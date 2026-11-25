@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { QueueItem } from "../shared/protocol";
-import { duplicateReason, tallySkipVotes } from "../worker/queue";
+import { duplicateReason, nextPacificMidnight, normalizeQuery, tallySkipVotes } from "../worker/queue";
 
 const MIN = 60_000;
 const now = 1_000_000_000_000;
@@ -98,5 +98,25 @@ describe("tallySkipVotes", () => {
 
   it("never skips with nobody connected", () => {
     expect(tallySkipVotes([], new Set()).skip).toBe(false);
+  });
+});
+
+describe("normalizeQuery", () => {
+  it("lowercases, trims and collapses whitespace", () => {
+    expect(normalizeQuery("  Eye of\t the   TIGER \n")).toBe("eye of the tiger");
+  });
+});
+
+describe("nextPacificMidnight", () => {
+  it("returns the next midnight in Los Angeles (summer, UTC-7)", () => {
+    // 2026-07-15 10:30 PDT = 17:30 UTC → next midnight PDT = 2026-07-16 07:00 UTC
+    expect(new Date(nextPacificMidnight(Date.UTC(2026, 6, 15, 17, 30))).toISOString()).toBe("2026-07-16T07:00:00.000Z");
+  });
+  it("returns the next midnight in Los Angeles (winter, UTC-8)", () => {
+    // 2026-11-25 23:59 PST = 2026-11-26 07:59 UTC → next midnight = 2026-11-26 08:00 UTC
+    expect(new Date(nextPacificMidnight(Date.UTC(2026, 10, 26, 7, 59))).toISOString()).toBe("2026-11-26T08:00:00.000Z");
+  });
+  it("just after midnight waits a full day", () => {
+    expect(nextPacificMidnight(Date.UTC(2026, 10, 26, 8, 0, 1)) - Date.UTC(2026, 10, 26, 8, 0, 1)).toBe(86_400_000 - 1000);
   });
 });

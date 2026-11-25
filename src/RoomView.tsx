@@ -73,7 +73,7 @@ export function RoomView({
         />
       )}
 
-      <AddSong request={request} />
+      <AddSong token={session.token} request={request} onUnauthorized={onUnauthorized} />
       <QueueList queue={room?.queue ?? []} mySessionId={session.sessionId} amHost={amHost} request={request} />
 
       <section className="card">

@@ -8,7 +8,7 @@ export interface VideoInfo {
   thumbnailUrl: string;
 }
 
-export type LookupResult = { ok: true; video: VideoInfo } | { ok: false; reason: string };
+export type LookupResult = { ok: true; video: VideoInfo } | { ok: false; reason: string; quota?: boolean };
 
 /** Parse ISO 8601 durations like PT3M34S, PT1H2M, P1DT2H. Returns 0 for P0D (live) or anything unparseable. */
 export function parseIsoDuration(text: string): number {
@@ -58,28 +58,70 @@ export function checkVideo(item: ApiVideo | undefined): LookupResult {
   };
 }
 
-export async function lookupVideo(apiKey: string | undefined, videoId: string): Promise<LookupResult> {
-  if (!apiKey) return { ok: false, reason: "The server has no YouTube API key yet." };
-  const url = new URL("https://www.googleapis.com/youtube/v3/videos");
-  url.searchParams.set("part", "snippet,contentDetails,status");
-  url.searchParams.set("id", videoId);
-  url.searchParams.set("key", apiKey);
+type ApiResult<T> = { ok: true; data: T } | { ok: false; quota: boolean };
 
+/** GET a YouTube Data API endpoint. Distinguishes "daily quota used up" from other failures. */
+async function callApi<T>(apiKey: string, endpoint: string, params: Record<string, string>): Promise<ApiResult<T>> {
+  const url = new URL(`https://www.googleapis.com/youtube/v3/${endpoint}`);
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+  url.searchParams.set("key", apiKey);
   let res: Response;
   try {
     res = await fetch(url);
   } catch {
-    return { ok: false, reason: "Couldn't reach YouTube. Try again." };
+    return { ok: false, quota: false };
   }
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as { error?: { errors?: { reason?: string }[] } } | null;
     const reason = body?.error?.errors?.[0]?.reason;
-    console.warn("videos.list failed", res.status, reason);
-    if (reason === "quotaExceeded" || reason === "dailyLimitExceeded") {
-      return { ok: false, reason: "YouTube's daily limit is used up. Try again tomorrow." };
-    }
-    return { ok: false, reason: "YouTube lookup failed. Try again." };
+    console.warn(`${endpoint} failed`, res.status, reason);
+    return { ok: false, quota: reason === "quotaExceeded" || reason === "dailyLimitExceeded" };
   }
-  const data = (await res.json()) as { items?: ApiVideo[] };
-  return checkVideo(data.items?.find((i) => i.id === videoId));
+  return { ok: true, data: (await res.json()) as T };
+}
+
+const QUOTA_MESSAGE = "YouTube's daily limit is used up. Try again tomorrow.";
+
+/** Fetch and check one video (1 quota unit). */
+export async function lookupVideo(apiKey: string | undefined, videoId: string): Promise<LookupResult> {
+  if (!apiKey) return { ok: false, reason: "The server has no YouTube API key yet." };
+  const res = await callApi<{ items?: ApiVideo[] }>(apiKey, "videos", { part: "snippet,contentDetails,status", id: videoId });
+  if (!res.ok) {
+    return res.quota
+      ? { ok: false, reason: QUOTA_MESSAGE, quota: true }
+      : { ok: false, reason: "YouTube lookup failed. Try again." };
+  }
+  return checkVideo(res.data.items?.find((i) => i.id === videoId));
+}
+
+export type SearchOutcome = { ok: true; results: VideoInfo[] } | { ok: false; quota: boolean };
+
+/**
+ * Search for embeddable videos (search.list, 100 units), then fetch details for the hits
+ * (videos.list, 1 unit) to get durations and drop anything that can't be queued.
+ */
+export async function searchVideos(apiKey: string, query: string, maxResults: number): Promise<SearchOutcome> {
+  const search = await callApi<{ items?: { id?: { videoId?: string } }[] }>(apiKey, "search", {
+    part: "id",
+    type: "video",
+    videoEmbeddable: "true",
+    maxResults: String(maxResults),
+    q: query,
+  });
+  if (!search.ok) return search;
+  const ids = (search.data.items ?? []).map((i) => i.id?.videoId).filter((id): id is string => !!id);
+  if (ids.length === 0) return { ok: true, results: [] };
+
+  const details = await callApi<{ items?: ApiVideo[] }>(apiKey, "videos", {
+    part: "snippet,contentDetails,status",
+    id: ids.join(","),
+  });
+  if (!details.ok) return details;
+  const byId = new Map((details.data.items ?? []).map((v) => [v.id, v]));
+  const results: VideoInfo[] = [];
+  for (const id of ids) {
+    const checked = checkVideo(byId.get(id));
+    if (checked.ok) results.push(checked.video);
+  }
+  return { ok: true, results };
 }

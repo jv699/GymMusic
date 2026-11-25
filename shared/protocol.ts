@@ -119,3 +119,15 @@ export interface JoinRequest {
 export type JoinResponse =
   | { ok: true; token: string; sessionId: string; name: string }
   | { ok: false; error: string };
+
+export interface SearchResult {
+  videoId: string;
+  title: string;
+  channel: string;
+  durationSec: number;
+  thumbnailUrl: string;
+}
+
+export type SearchResponse =
+  | { ok: true; results: SearchResult[] }
+  | { ok: false; reason: "quota" | "rate" | "invalid" | "error" | "unauthorized"; message: string };

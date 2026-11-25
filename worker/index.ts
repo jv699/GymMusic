@@ -50,6 +50,18 @@ async function handleJoin(request: Request, env: Env): Promise<Response> {
   return Response.json(result.body, { status: result.status });
 }
 
+/** GET /api/search?q=… with `Authorization: Bearer <token>`. */
+async function handleSearch(request: Request, env: Env): Promise<Response> {
+  const auth = request.headers.get("Authorization") ?? "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  const session = token ? await verifyToken(env, token) : null;
+  if (!session) {
+    return Response.json({ ok: false, reason: "unauthorized", message: "Please join again." }, { status: 401 });
+  }
+  const q = new URL(request.url).searchParams.get("q");
+  return Response.json(await room(env).search(session.sessionId, q));
+}
+
 async function handleSocket(request: Request, env: Env): Promise<Response> {
   if (request.headers.get("Upgrade") !== "websocket") {
     return new Response("Expected WebSocket", { status: 426 });
@@ -73,6 +85,7 @@ export default {
       if (pathname === "/api/health") return Response.json({ ok: true });
       if (pathname === "/api/join" && request.method === "POST") return await handleJoin(request, env);
       if (pathname === "/api/ws") return await handleSocket(request, env);
+      if (pathname === "/api/search" && request.method === "GET") return await handleSearch(request, env);
       return new Response("Not found", { status: 404 });
     } catch (err) {
       if (err instanceof ConfigError) {

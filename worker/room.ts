@@ -8,6 +8,7 @@ import type {
   PlayerState,
   QueueItem,
   RoomSnapshot,
+  SearchResponse,
   ServerMessage,
   SkipVotes,
 } from "../shared/protocol";
@@ -16,8 +17,8 @@ import { isVideoId } from "../shared/youtube";
 import { ConfigError, issueToken, normalizeName, requireSecrets, secretEquals } from "./auth";
 import { CONFIG } from "./config";
 import { parseClientMessage } from "./messages";
-import { duplicateReason, tallySkipVotes, type FinishedItem } from "./queue";
-import { lookupVideo } from "./youtube";
+import { duplicateReason, nextPacificMidnight, normalizeQuery, tallySkipVotes, type FinishedItem } from "./queue";
+import { lookupVideo, searchVideos } from "./youtube";
 
 /** Identity attached to each socket; survives hibernation via serializeAttachment. */
 interface SocketInfo {
@@ -46,6 +47,12 @@ export const NAME_HEADER = "X-GymMusic-Name";
 export const IP_HEADER = "X-GymMusic-IP";
 
 type Reply = (ok: boolean, message: string) => void;
+
+const SEARCH_QUOTA_RESPONSE: SearchResponse = {
+  ok: false,
+  reason: "quota",
+  message: "Search is used up for today. Paste a YouTube link instead.",
+};
 
 /**
  * The single room. Owns all state and is the source of truth.
@@ -82,6 +89,17 @@ export class Room extends DurableObject<Env> {
 
       -- Small single values (now playing, host) as JSON.
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+      -- Search results by normalized query; reused for CONFIG.searchCacheTtlDays.
+      CREATE TABLE IF NOT EXISTS search_cache (
+        query TEXT PRIMARY KEY,
+        results TEXT NOT NULL,
+        fetched_at INTEGER NOT NULL
+      );
+
+      -- Uncached searches per session, for the per-person hourly limit.
+      CREATE TABLE IF NOT EXISTS search_log (session_id TEXT NOT NULL, at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS search_log_session ON search_log (session_id, at);
     `);
     // Answer keepalive pings without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PONG));
@@ -112,6 +130,65 @@ export class Room extends DurableObject<Env> {
     const sessionId = crypto.randomUUID();
     const token = await issueToken(this.env, { sessionId, name, issuedAt: Date.now() });
     return { status: 200, body: { ok: true, token, sessionId, name } };
+  }
+
+  // ---- Search ---------------------------------------------------------------
+
+  /**
+   * Search YouTube for songs. Each uncached search costs ~101 of the 10,000 daily quota
+   * units, so results are cached, each person is rate-limited, and once YouTube reports
+   * the quota used up no more calls are made until it resets at midnight Pacific.
+   */
+  async search(sessionId: string, rawQuery: unknown): Promise<SearchResponse> {
+    const query = typeof rawQuery === "string" ? normalizeQuery(rawQuery) : "";
+    if (!query) return { ok: false, reason: "invalid", message: "Type something to search for." };
+    if ([...query].length > CONFIG.searchMaxLength) {
+      return { ok: false, reason: "invalid", message: "That search is too long." };
+    }
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    const ttlMs = CONFIG.searchCacheTtlDays * 86_400_000;
+
+    const cached = sql
+      .exec<{ results: string }>("SELECT results FROM search_cache WHERE query = ? AND fetched_at > ?", query, now - ttlMs)
+      .toArray()[0];
+    if (cached) return { ok: true, results: JSON.parse(cached.results) };
+
+    const quotaUntil = this.getMeta<number>("searchQuotaUntil");
+    if (quotaUntil && now < quotaUntil) return SEARCH_QUOTA_RESPONSE;
+
+    const apiKey = this.env.YOUTUBE_API_KEY;
+    if (!apiKey) return { ok: false, reason: "error", message: "The server has no YouTube API key yet." };
+
+    const hourAgo = now - 3_600_000;
+    sql.exec("DELETE FROM search_log WHERE at < ?", hourAgo);
+    const { n } = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM search_log WHERE session_id = ?", sessionId).one();
+    if (n >= CONFIG.searchesPerSessionPerHour) {
+      return {
+        ok: false,
+        reason: "rate",
+        message: "You've searched a lot this hour. Paste a YouTube link instead, or try again later.",
+      };
+    }
+    sql.exec("INSERT INTO search_log (session_id, at) VALUES (?, ?)", sessionId, now);
+
+    const outcome = await searchVideos(apiKey, query, CONFIG.searchResults);
+    if (!outcome.ok) {
+      if (outcome.quota) {
+        this.setMeta("searchQuotaUntil", nextPacificMidnight(now));
+        return SEARCH_QUOTA_RESPONSE;
+      }
+      return { ok: false, reason: "error", message: "Search didn't work. Try again, or paste a link." };
+    }
+    sql.exec("DELETE FROM search_cache WHERE fetched_at < ?", now - ttlMs);
+    sql.exec(
+      "INSERT INTO search_cache (query, results, fetched_at) VALUES (?, ?, ?) " +
+        "ON CONFLICT (query) DO UPDATE SET results = excluded.results, fetched_at = excluded.fetched_at",
+      query,
+      JSON.stringify(outcome.results),
+      now,
+    );
+    return { ok: true, results: outcome.results };
   }
 
   private isRateLimited(ip: string): boolean {
@@ -233,7 +310,10 @@ export class Room extends DurableObject<Env> {
     if (early) return reply(false, early);
 
     const result = await lookupVideo(this.env.YOUTUBE_API_KEY, videoId);
-    if (!result.ok) return reply(false, result.reason);
+    if (!result.ok) {
+      if (result.quota) this.setMeta("searchQuotaUntil", nextPacificMidnight(Date.now()));
+      return reply(false, result.reason);
+    }
 
     const late = this.duplicateCheck(videoId);
     if (late) return reply(false, late);

@@ -42,3 +42,24 @@ export function tallySkipVotes(
   const needed = CONFIG.skipVotesNeeded(connected.size);
   return { voters: live, needed, skip: connected.size > 0 && live.length >= needed };
 }
+
+/** Lowercase, trim, collapse whitespace: "  Eye of  the Tiger " and "eye of the tiger" share a cache entry. */
+export function normalizeQuery(raw: string): string {
+  return raw.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+/**
+ * YouTube's daily quota resets at midnight Pacific time. Returns that moment (ms) after `now`.
+ */
+export function nextPacificMidnight(now: number): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles",
+    hour12: false,
+    hour: "numeric",
+    minute: "numeric",
+    second: "numeric",
+  }).formatToParts(new Date(now));
+  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+  const sinceMidnight = ((get("hour") % 24) * 3600 + get("minute") * 60 + get("second")) * 1000 + (now % 1000);
+  return now - sinceMidnight + 24 * 3600 * 1000;
+}

@@ -106,3 +106,6 @@ button.big { min-height: 56px; font-size: 1.1rem; }
 .banner { cursor: pointer; }
 button.skip { margin-top: 12px; }
 button.skip.voted { border-color: var(--warn); color: var(--warn); }
+.results-head { display: flex; justify-content: space-between; align-items: center; margin: 12px 0 8px; }
+.results li { display: grid; gap: 4px; }
+.results .error { margin: 0; }

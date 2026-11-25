@@ -4,6 +4,12 @@ export const CONFIG = {
   duplicateWindowMinutes: 120,
   /** How long cached search results are reused. */
   searchCacheTtlDays: 7,
+  /** Results per search. */
+  searchResults: 10,
+  /** Uncached searches one person can run per hour (each costs ~101 of 10,000 daily quota units). */
+  searchesPerSessionPerHour: 30,
+  /** Longest search query accepted. */
+  searchMaxLength: 100,
   /** How many finished songs to remember. */
   historyLength: 50,
   /** Votes needed to skip with n people connected (Host included). */
