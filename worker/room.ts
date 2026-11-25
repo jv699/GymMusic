@@ -1,8 +1,19 @@
 import { DurableObject } from "cloudflare:workers";
-import type { JoinResponse, Member, RoomSnapshot, ServerMessage } from "../shared/protocol";
+import type {
+  JoinResponse,
+  Member,
+  NowPlaying,
+  QueueItem,
+  RoomSnapshot,
+  ServerMessage,
+} from "../shared/protocol";
 import { PING, PONG, WS_PROTOCOL } from "../shared/protocol";
+import { isVideoId } from "../shared/youtube";
 import { ConfigError, issueToken, normalizeName, requireSecrets, secretEquals } from "./auth";
 import { CONFIG } from "./config";
+import { parseClientMessage } from "./messages";
+import { duplicateReason, type FinishedItem } from "./queue";
+import { lookupVideo } from "./youtube";
 
 /** Identity attached to each socket; survives hibernation via serializeAttachment. */
 interface SocketInfo {
@@ -24,6 +35,26 @@ export class Room extends DurableObject<Env> {
     ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS auth_failures (ip TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS auth_failures_ip ON auth_failures (ip, at);
+
+      -- Upcoming songs in play order (seq). Items are stored as JSON QueueItem.
+      CREATE TABLE IF NOT EXISTS queue (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        video_id TEXT NOT NULL,
+        data TEXT NOT NULL
+      );
+
+      -- Finished songs, newest last; trimmed to CONFIG.historyLength. Used for the duplicate rule.
+      CREATE TABLE IF NOT EXISTS history (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        video_id TEXT NOT NULL,
+        finished_at INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS history_video ON history (video_id, finished_at);
+
+      -- Small single values (now playing, host) as JSON.
+      CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
     // Answer keepalive pings without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING, PONG));
@@ -92,9 +123,21 @@ export class Room extends DurableObject<Env> {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    // Client → server actions arrive in later steps (queue, host, skip).
-    if (typeof message !== "string") return;
-    this.send(ws, { type: "notice", message: "Not supported yet." });
+    const info = ws.deserializeAttachment() as SocketInfo | null;
+    const msg = typeof message === "string" ? parseClientMessage(message) : null;
+    if (!info || !msg) {
+      this.send(ws, { type: "notice", message: "The app sent something the server didn't understand. Try reloading." });
+      return;
+    }
+    const reply = (ok: boolean, text: string) =>
+      this.send(ws, { type: "result", requestId: msg.requestId, ok, message: text });
+
+    switch (msg.type) {
+      case "add":
+        return this.addSong(info, msg.videoId, reply);
+      case "remove":
+        return this.removeSong(info, msg.itemId, reply);
+    }
   }
 
   async webSocketClose(ws: WebSocket, code: number): Promise<void> {
@@ -116,6 +159,99 @@ export class Room extends DurableObject<Env> {
     this.broadcastSnapshot(ws);
   }
 
+  // ---- Queue ---------------------------------------------------------------
+
+  private async addSong(who: SocketInfo, videoId: string, reply: Reply): Promise<void> {
+    if (!isVideoId(videoId)) return reply(false, "That isn't a YouTube video link.");
+
+    // Check before the lookup to save quota, and again after: other adds may have
+    // landed while we were waiting on YouTube.
+    const early = this.duplicateCheck(videoId);
+    if (early) return reply(false, early);
+
+    const result = await lookupVideo(this.env.YOUTUBE_API_KEY, videoId);
+    if (!result.ok) return reply(false, result.reason);
+
+    const late = this.duplicateCheck(videoId);
+    if (late) return reply(false, late);
+
+    const item: QueueItem = {
+      id: crypto.randomUUID(),
+      ...result.video,
+      addedBy: { sessionId: who.sessionId, name: who.name },
+      addedAt: Date.now(),
+    };
+    this.ctx.storage.sql.exec(
+      "INSERT INTO queue (id, video_id, data) VALUES (?, ?, ?)",
+      item.id,
+      item.videoId,
+      JSON.stringify(item),
+    );
+    // Starting playback when a Host is connected arrives in step 4.
+    this.broadcastSnapshot();
+    reply(true, `Added “${item.title}”.`);
+  }
+
+  private removeSong(who: SocketInfo, itemId: string, reply: Reply): void {
+    const item = this.queueItem(itemId);
+    if (!item) return reply(false, "That song is no longer in the queue.");
+    if (item.addedBy.sessionId !== who.sessionId && this.hostSessionId() !== who.sessionId) {
+      return reply(false, "You can only remove songs you added.");
+    }
+    this.ctx.storage.sql.exec("DELETE FROM queue WHERE id = ?", itemId);
+    this.broadcastSnapshot();
+    reply(true, `Removed “${item.title}”.`);
+  }
+
+  private duplicateCheck(videoId: string): string | null {
+    return duplicateReason(
+      videoId,
+      {
+        nowPlaying: this.nowPlaying()?.item ?? null,
+        queue: this.queue(),
+        lastFinished: this.lastFinished(videoId),
+      },
+      Date.now(),
+    );
+  }
+
+  // ---- Storage reads -----------------------------------------------------
+
+  private queue(): QueueItem[] {
+    return this.ctx.storage.sql
+      .exec<{ data: string }>("SELECT data FROM queue ORDER BY seq")
+      .toArray()
+      .map((row) => JSON.parse(row.data) as QueueItem);
+  }
+
+  private queueItem(itemId: string): QueueItem | null {
+    const rows = this.ctx.storage.sql.exec<{ data: string }>("SELECT data FROM queue WHERE id = ?", itemId).toArray();
+    return rows[0] ? (JSON.parse(rows[0].data) as QueueItem) : null;
+  }
+
+  private lastFinished(videoId: string): FinishedItem | null {
+    const rows = this.ctx.storage.sql
+      .exec<{ data: string; finished_at: number }>(
+        "SELECT data, finished_at FROM history WHERE video_id = ? ORDER BY finished_at DESC LIMIT 1",
+        videoId,
+      )
+      .toArray();
+    return rows[0] ? { item: JSON.parse(rows[0].data) as QueueItem, finishedAt: rows[0].finished_at } : null;
+  }
+
+  private nowPlaying(): NowPlaying | null {
+    return this.getMeta<NowPlaying>("nowPlaying");
+  }
+
+  private hostSessionId(): string | null {
+    return this.getMeta<string>("hostSessionId");
+  }
+
+  private getMeta<T>(key: string): T | null {
+    const rows = this.ctx.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", key).toArray();
+    return rows[0] ? (JSON.parse(rows[0].value) as T) : null;
+  }
+
   // ---- State broadcast ---------------------------------------------------
 
   /** Open sockets, excluding one that is in the middle of closing. */
@@ -126,18 +262,23 @@ export class Room extends DurableObject<Env> {
   }
 
   private members(exclude?: WebSocket): Member[] {
+    const hostId = this.hostSessionId();
     const bySession = new Map<string, Member>();
     for (const ws of this.sockets(exclude)) {
       const info = ws.deserializeAttachment() as SocketInfo | null;
       if (info && !bySession.has(info.sessionId)) {
-        bySession.set(info.sessionId, { sessionId: info.sessionId, name: info.name, isHost: false });
+        bySession.set(info.sessionId, {
+          sessionId: info.sessionId,
+          name: info.name,
+          isHost: info.sessionId === hostId,
+        });
       }
     }
     return [...bySession.values()];
   }
 
   private snapshot(exclude?: WebSocket): RoomSnapshot {
-    return { members: this.members(exclude) };
+    return { members: this.members(exclude), nowPlaying: this.nowPlaying(), queue: this.queue() };
   }
 
   /** The state is small, so every change sends the full snapshot to everyone. */
@@ -160,3 +301,5 @@ export class Room extends DurableObject<Env> {
     }
   }
 }
+
+type Reply = (ok: boolean, message: string) => void;

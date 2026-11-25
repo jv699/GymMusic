@@ -1,0 +1,30 @@
+/** Pure queue rules, kept free of storage so they're easy to test. */
+import type { QueueItem } from "../shared/protocol";
+import { CONFIG } from "./config";
+
+export interface FinishedItem {
+  item: QueueItem;
+  finishedAt: number;
+}
+
+/** Why a video can't be added right now, or null if it can. */
+export function duplicateReason(
+  videoId: string,
+  state: { nowPlaying: QueueItem | null; queue: QueueItem[]; lastFinished: FinishedItem | null },
+  now: number,
+): string | null {
+  if (state.nowPlaying?.videoId === videoId) {
+    return `That's playing right now (added by ${state.nowPlaying.addedBy.name}).`;
+  }
+  const queued = state.queue.find((q) => q.videoId === videoId);
+  if (queued) return `That's already in the queue (added by ${queued.addedBy.name}).`;
+
+  const windowMs = CONFIG.duplicateWindowMinutes * 60_000;
+  if (state.lastFinished && now - state.lastFinished.finishedAt < windowMs) {
+    const { item, finishedAt } = state.lastFinished;
+    const ago = Math.max(1, Math.round((now - finishedAt) / 60_000));
+    const wait = Math.max(1, Math.ceil((finishedAt + windowMs - now) / 60_000));
+    return `That played ${ago} min ago (added by ${item.addedBy.name}). It can be added again in ${wait} min.`;
+  }
+  return null;
+}

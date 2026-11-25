@@ -1,3 +1,6 @@
+import { AddSong } from "./AddSong";
+import { NowPlayingCard } from "./NowPlayingCard";
+import { QueueList } from "./QueueList";
 import type { StoredSession } from "./session";
 import { useRoom, type ConnectionStatus } from "./useRoom";
 
@@ -16,8 +19,9 @@ export function RoomView({
   onLeave: () => void;
   onUnauthorized: () => void;
 }) {
-  const { status, room, notice, dismissNotice } = useRoom(session.token, onUnauthorized);
+  const { status, room, notice, dismissNotice, request } = useRoom(session.token, onUnauthorized);
   const members = room?.members ?? [];
+  const amHost = members.some((m) => m.sessionId === session.sessionId && m.isHost);
 
   return (
     <main className="app">
@@ -31,10 +35,9 @@ export function RoomView({
         <p className="banner" onClick={dismissNotice}>{notice}</p>
       )}
 
-      <section className="card">
-        <h2>Now playing</h2>
-        <p className="muted">Nothing yet. The queue arrives in the next step.</p>
-      </section>
+      <NowPlayingCard nowPlaying={room?.nowPlaying ?? null} />
+      <AddSong request={request} />
+      <QueueList queue={room?.queue ?? []} mySessionId={session.sessionId} amHost={amHost} request={request} />
 
       <section className="card">
         <h2>In the room ({members.length})</h2>
