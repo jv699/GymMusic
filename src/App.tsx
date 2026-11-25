@@ -13,9 +13,9 @@ export function App() {
     setSession(null);
   }, []);
 
-  const unauthorized = useCallback(() => {
+  const unauthorized = useCallback((message: string) => {
     clearSession();
-    setJoinMessage("Your session ended (the room password may have changed). Please join again.");
+    setJoinMessage(message);
     setSession(null);
   }, []);
 

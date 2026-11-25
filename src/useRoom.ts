@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import type { ClientRequest, PlayerState, RequestResult, RoomSnapshot, ServerMessage } from "../shared/protocol";
-import { CLOSE_UNAUTHORIZED, PING, PONG, WS_PROTOCOL } from "../shared/protocol";
+import { CLOSE_KICKED, CLOSE_UNAUTHORIZED, PING, PONG, WS_PROTOCOL } from "../shared/protocol";
 import { loadPlayerTab, savePlayerTab } from "./session";
 
 export type ConnectionStatus = "connecting" | "open" | "reconnecting";
@@ -36,7 +36,8 @@ function nextRequestId(): string {
  */
 export function useRoom(
   token: string,
-  onUnauthorized: () => void,
+  /** Called when the server won't let this session in any more; the message says why. */
+  onUnauthorized: (message: string) => void,
   playerStateRef: RefObject<(() => PlayerState | null) | null>,
 ) {
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
@@ -139,6 +140,26 @@ export function useRoom(
       retryTimer = setTimeout(connect, base * (0.5 + Math.random() * 0.5));
     };
 
+    /** The server won't take this session any more: stop for good and go back to Join. */
+    const endSession = (message: string) => {
+      if (stopped) return;
+      stopped = true;
+      const ws = socketRef.current;
+      socketRef.current = null;
+      stopKeepalive();
+      failPending();
+      if (ws) {
+        ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+      setPlayerTab(false);
+      onUnauthorizedRef.current(message);
+    };
+
     const handleMessage = (data: unknown) => {
       if (data === PONG) {
         clearTimeout(pongTimer);
@@ -165,6 +186,9 @@ export function useRoom(
           break;
         case "notice":
           setNotice(msg.message);
+          break;
+        case "removed":
+          endSession(msg.message);
           break;
         case "result": {
           const p = pending.get(msg.requestId);
@@ -202,12 +226,12 @@ export function useRoom(
       ws.onmessage = (event) => handleMessage(event.data);
       ws.onclose = (event) => {
         if (socketRef.current !== ws) return;
-        if (event.code === CLOSE_UNAUTHORIZED) {
-          stopped = true;
-          socketRef.current = null;
-          stopKeepalive();
-          failPending();
-          onUnauthorizedRef.current();
+        if (event.code === CLOSE_UNAUTHORIZED || event.code === CLOSE_KICKED) {
+          endSession(
+            event.code === CLOSE_KICKED
+              ? "The Host removed you from the room."
+              : "Your session ended (the room password may have changed). Please join again.",
+          );
           return;
         }
         abandon();

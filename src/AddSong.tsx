@@ -6,7 +6,7 @@ import { formatDuration } from "./format";
 interface Props {
   token: string;
   request: (message: ClientRequest) => Promise<RequestResult>;
-  onUnauthorized: () => void;
+  onUnauthorized: (message: string) => void;
 }
 
 type ItemState = { adding: true } | { added: true } | { error: string };
@@ -52,11 +52,11 @@ export function AddSong({ token, request, onUnauthorized }: Props) {
       const res = await fetch(`/api/search?q=${encodeURIComponent(query)}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
+      data = (await res.json()) as SearchResponse;
       if (res.status === 401) {
-        onUnauthorized();
+        onUnauthorized(!data.ok ? data.message : "Please join again.");
         return;
       }
-      data = (await res.json()) as SearchResponse;
     } catch {
       setMessage({ ok: false, message: "Couldn't reach the server. Check your connection." });
       return;

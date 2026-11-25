@@ -6,6 +6,9 @@ export const WS_PROTOCOL = "gymmusic";
 /** Close code sent when the token is missing or invalid (e.g. the room password changed). */
 export const CLOSE_UNAUTHORIZED = 4001;
 
+/** Close code sent when the Host removed this person. */
+export const CLOSE_KICKED = 4002;
+
 /** Keepalive messages; the Room auto-responds without waking from hibernation. */
 export const PING = "ping";
 export const PONG = "pong";
@@ -42,6 +45,8 @@ export interface NowPlaying {
   startedAt: number | null;
   /** When paused: the position in seconds. */
   pausedAtPosition: number;
+  /** When paused: whether the Host paused, or their phone locked / switched apps. */
+  pauseReason?: "host" | "background";
 }
 
 export interface HostInfo {
@@ -73,7 +78,8 @@ export interface PlayerState {
   position: number;
 }
 
-export type PlayerEventType = "playing" | "paused" | "ended" | "error";
+/** "backgrounded": the Host's page was hidden (phone locked, switched apps); iOS stops playback. */
+export type PlayerEventType = "playing" | "paused" | "backgrounded" | "ended" | "error";
 
 /** Messages the browser sends. `requestId` lets the server reply to just that request. */
 export type ClientMessage =
@@ -83,6 +89,7 @@ export type ClientMessage =
   /** The Host's player tab reconnected; carries what its player is doing. */
   | { type: "resumeHost"; requestId: string; player: PlayerState | null }
   | { type: "releaseHost"; requestId: string }
+  | { type: "kick"; requestId: string; sessionId: string }
   | { type: "voteSkip"; requestId: string }
   | { type: "unvoteSkip"; requestId: string }
   | { type: "hostSkip"; requestId: string }
@@ -109,7 +116,9 @@ export type ServerMessage =
   /** `player` is true only on the socket of the Host tab that should make sound. */
   | { type: "snapshot"; room: RoomSnapshot; player: boolean }
   | ({ type: "result"; requestId: string } & RequestResult)
-  | { type: "notice"; message: string };
+  | { type: "notice"; message: string }
+  /** This session was removed by the Host. Sent before closing, since a bare close frame can go undelivered. */
+  | { type: "removed"; message: string };
 
 export interface JoinRequest {
   name: string;

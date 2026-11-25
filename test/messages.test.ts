@@ -100,3 +100,22 @@ describe("parseClientMessage: skip votes", () => {
     expect(parseClientMessage('{"type":"unvoteSkip","requestId":"r"}')).toEqual({ type: "unvoteSkip", requestId: "r" });
   });
 });
+
+describe("parseClientMessage: kick and backgrounded", () => {
+  it("parses kick", () => {
+    expect(parseClientMessage('{"type":"kick","requestId":"r","sessionId":"abc"}')).toEqual({
+      type: "kick",
+      requestId: "r",
+      sessionId: "abc",
+    });
+  });
+  it("rejects kick without a session id", () => {
+    expect(parseClientMessage('{"type":"kick","requestId":"r"}')).toBeNull();
+    expect(parseClientMessage(JSON.stringify({ type: "kick", requestId: "r", sessionId: "x".repeat(65) }))).toBeNull();
+  });
+  it("accepts the backgrounded player event", () => {
+    expect(
+      parseClientMessage('{"type":"playerEvent","requestId":"r","itemId":"i","event":"backgrounded","position":42}'),
+    ).toMatchObject({ event: "backgrounded", position: 42 });
+  });
+});

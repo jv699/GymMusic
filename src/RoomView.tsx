@@ -3,6 +3,7 @@ import type { PlayerState } from "../shared/protocol";
 import { AddSong } from "./AddSong";
 import { HostPanel } from "./host/HostPanel";
 import { HostClaim } from "./HostClaim";
+import { MemberList } from "./MemberList";
 import { NowPlayingCard } from "./NowPlayingCard";
 import { QueueList } from "./QueueList";
 import type { StoredSession } from "./session";
@@ -23,7 +24,7 @@ export function RoomView({
 }: {
   session: StoredSession;
   onLeave: () => void;
-  onUnauthorized: () => void;
+  onUnauthorized: (message: string) => void;
 }) {
   const playerStateRef = useRef<(() => PlayerState | null) | null>(null);
   const { status, room, notice, dismissNotice, request, send, isPlayerTab, serverOffset } = useRoom(
@@ -76,18 +77,7 @@ export function RoomView({
       <AddSong token={session.token} request={request} onUnauthorized={onUnauthorized} />
       <QueueList queue={room?.queue ?? []} mySessionId={session.sessionId} amHost={amHost} request={request} />
 
-      <section className="card">
-        <h2>In the room ({members.length})</h2>
-        <ul className="members">
-          {members.map((m) => (
-            <li key={m.sessionId}>
-              {m.name}
-              {m.sessionId === session.sessionId && <span className="muted"> (you)</span>}
-              {m.isHost && <span className="tag">Host</span>}
-            </li>
-          ))}
-        </ul>
-      </section>
+      <MemberList members={members} mySessionId={session.sessionId} amHost={amHost} request={request} />
 
       {!isPlayerTab && room && (
         <HostClaim host={room.host} hostingElsewhere={amHost} request={request} />

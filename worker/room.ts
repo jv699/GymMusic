@@ -12,7 +12,7 @@ import type {
   ServerMessage,
   SkipVotes,
 } from "../shared/protocol";
-import { PING, PONG, WS_PROTOCOL } from "../shared/protocol";
+import { CLOSE_KICKED, PING, PONG, WS_PROTOCOL } from "../shared/protocol";
 import { isVideoId } from "../shared/youtube";
 import { ConfigError, issueToken, normalizeName, requireSecrets, secretEquals } from "./auth";
 import { CONFIG } from "./config";
@@ -97,6 +97,9 @@ export class Room extends DurableObject<Env> {
         fetched_at INTEGER NOT NULL
       );
 
+      -- Sessions the Host removed. Their tokens stay signed, so they're refused here.
+      CREATE TABLE IF NOT EXISTS revoked_sessions (session_id TEXT PRIMARY KEY, at INTEGER NOT NULL);
+
       -- Uncached searches per session, for the per-person hourly limit.
       CREATE TABLE IF NOT EXISTS search_log (session_id TEXT NOT NULL, at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS search_log_session ON search_log (session_id, at);
@@ -140,6 +143,9 @@ export class Room extends DurableObject<Env> {
    * the quota used up no more calls are made until it resets at midnight Pacific.
    */
   async search(sessionId: string, rawQuery: unknown): Promise<SearchResponse> {
+    if (this.isRevoked(sessionId)) {
+      return { ok: false, reason: "unauthorized", message: "The Host removed you from the room." };
+    }
     const query = typeof rawQuery === "string" ? normalizeQuery(rawQuery) : "";
     if (!query) return { ok: false, reason: "invalid", message: "Type something to search for." };
     if ([...query].length > CONFIG.searchMaxLength) {
@@ -214,6 +220,12 @@ export class Room extends DurableObject<Env> {
     }
 
     const { 0: client, 1: server } = new WebSocketPair();
+    if (this.isRevoked(sessionId)) {
+      // Complete the handshake, then close with a code the page understands.
+      server.accept();
+      server.close(CLOSE_KICKED, "Removed by the Host");
+      return new Response(null, { status: 101, webSocket: client, headers: { "Sec-WebSocket-Protocol": WS_PROTOCOL } });
+    }
     const info: SocketInfo = {
       sessionId,
       name: decodeURIComponent(name),
@@ -257,6 +269,8 @@ export class Room extends DurableObject<Env> {
       case "voteSkip":
       case "unvoteSkip":
         return this.vote(info, msg.type === "voteSkip", reply);
+      case "kick":
+        return this.kick(info, msg.sessionId, reply);
       case "hostSkip":
       case "hostPause":
       case "hostResume":
@@ -374,15 +388,15 @@ export class Room extends DurableObject<Env> {
   }
 
   /** Drop votes from people who left; skip if the threshold is met. Returns whether it skipped. */
-  private applySkipVotes(exclude?: WebSocket): boolean {
+  private applySkipVotes(...exclude: WebSocket[]): boolean {
     const np = this.nowPlaying();
     if (!np) return false;
     const stored = this.storedVoters(np.item.id);
     if (stored.length === 0) return false;
-    const tally = tallySkipVotes(stored, this.connectedSessions(exclude));
+    const tally = tallySkipVotes(stored, this.connectedSessions(...exclude));
     if (tally.skip) {
       this.advance();
-      this.broadcastNotice(`Skipped “${np.item.title}” by vote.`, exclude);
+      this.broadcastNotice(`Skipped “${np.item.title}” by vote.`, ...exclude);
       return true;
     }
     if (tally.voters.length !== stored.length) {
@@ -396,10 +410,57 @@ export class Room extends DurableObject<Env> {
     return stored?.itemId === itemId ? stored.voters : [];
   }
 
-  private skipState(exclude?: WebSocket): SkipVotes {
+  private skipState(...exclude: WebSocket[]): SkipVotes {
     const np = this.nowPlaying();
-    const tally = tallySkipVotes(np ? this.storedVoters(np.item.id) : [], this.connectedSessions(exclude));
+    const tally = tallySkipVotes(np ? this.storedVoters(np.item.id) : [], this.connectedSessions(...exclude));
     return { voters: tally.voters, needed: tally.needed };
+  }
+
+  // ---- Removing people -------------------------------------------------------
+
+  /**
+   * Host removes someone: their saved login stops working, their open pages are sent back
+   * to the join screen, and their queued songs are dropped. They can rejoin only with the
+   * room password (changing the password is the way to keep someone out for good).
+   */
+  private kick(who: SocketInfo, targetId: string, reply: Reply): void {
+    if (this.host()?.sessionId !== who.sessionId) return reply(false, "Only the Host can remove people.");
+    if (targetId === who.sessionId) return reply(false, "You can't remove yourself. Use Stop hosting instead.");
+
+    const sockets = this.ctx.getWebSockets(targetId);
+    const name = sockets.map(socketInfo).find((i) => i)?.name ?? "That person";
+    const sql = this.ctx.storage.sql;
+    sql.exec("INSERT OR IGNORE INTO revoked_sessions (session_id, at) VALUES (?, ?)", targetId, Date.now());
+    const removed = this.queue().filter((item) => item.addedBy.sessionId === targetId);
+    for (const item of removed) sql.exec("DELETE FROM queue WHERE id = ?", item.id);
+
+    for (const ws of sockets) {
+      // Say so in a message first: a server-initiated close on an idle hibernated socket
+      // isn't reliably delivered, but messages are.
+      this.send(ws, { type: "removed", message: "The Host removed you from the room." });
+      try {
+        ws.close(CLOSE_KICKED, "Removed by the Host");
+      } catch {
+        // already closed
+      }
+    }
+    // Our close handler may not run promptly for sockets we close ourselves, so tidy up now.
+    const exclude = new Set(sockets);
+    const np = this.nowPlaying();
+    if (np) {
+      const voters = this.storedVoters(np.item.id).filter((v) => v !== targetId);
+      this.setMeta<StoredSkipVotes>("skipVotes", { itemId: np.item.id, voters });
+    }
+    this.applySkipVotes(...exclude);
+    this.broadcastSnapshot(...exclude);
+    const songs = removed.length ? ` and their ${removed.length === 1 ? "song" : `${removed.length} songs`}` : "";
+    reply(true, `Removed ${name}${songs}.`);
+  }
+
+  private isRevoked(sessionId: string): boolean {
+    return this.ctx.storage.sql
+      .exec("SELECT 1 FROM revoked_sessions WHERE session_id = ?", sessionId)
+      .toArray().length > 0;
   }
 
   // ---- Host role -----------------------------------------------------------
@@ -463,7 +524,7 @@ export class Room extends DurableObject<Env> {
       return reply(true, `Skipped “${np.item.title}”.`);
     }
     if (action === "hostPause" && np.status === "playing") {
-      this.setNowPlaying({ ...np, status: "paused", startedAt: null, pausedAtPosition: position(np, now) });
+      this.setNowPlaying({ ...np, status: "paused", startedAt: null, pausedAtPosition: position(np, now), pauseReason: "host" });
     } else if (action === "hostResume" && np.status === "paused") {
       // startedAt is refined when the player reports it's actually playing.
       this.setNowPlaying({ ...np, status: "playing", startedAt: now - np.pausedAtPosition * 1000 });
@@ -484,11 +545,13 @@ export class Room extends DurableObject<Env> {
         this.setNowPlaying({ ...np, status: "playing", startedAt: now - (msg.position ?? 0) * 1000 });
         break;
       case "paused":
+      case "backgrounded":
         this.setNowPlaying({
           ...np,
           status: "paused",
           startedAt: null,
           pausedAtPosition: msg.position ?? position(np, now),
+          pauseReason: msg.event === "backgrounded" ? "background" : "host",
         });
         break;
       case "ended":
@@ -605,6 +668,10 @@ export class Room extends DurableObject<Env> {
   }
 
   private setNowPlaying(value: NowPlaying | null): void {
+    if (value && value.status !== "paused") {
+      const { pauseReason: _drop, ...rest } = value;
+      value = rest;
+    }
     this.setMeta("nowPlaying", value);
   }
 
@@ -632,29 +699,29 @@ export class Room extends DurableObject<Env> {
   // ---- State broadcast ---------------------------------------------------
 
   /** Open sockets, excluding one that is in the middle of closing. */
-  private sockets(exclude?: WebSocket): WebSocket[] {
+  private sockets(...exclude: WebSocket[]): WebSocket[] {
     return this.ctx
       .getWebSockets()
-      .filter((ws) => ws !== exclude && ws.readyState === WebSocket.OPEN);
+      .filter((ws) => !exclude.includes(ws) && ws.readyState === WebSocket.OPEN);
   }
 
-  private playerSocket(exclude?: WebSocket): WebSocket | null {
-    return this.sockets(exclude).find((ws) => socketInfo(ws)?.player) ?? null;
+  private playerSocket(...exclude: WebSocket[]): WebSocket | null {
+    return this.sockets(...exclude).find((ws) => socketInfo(ws)?.player) ?? null;
   }
 
-  private connectedSessions(exclude?: WebSocket): Set<string> {
+  private connectedSessions(...exclude: WebSocket[]): Set<string> {
     const ids = new Set<string>();
-    for (const ws of this.sockets(exclude)) {
+    for (const ws of this.sockets(...exclude)) {
       const info = socketInfo(ws);
       if (info) ids.add(info.sessionId);
     }
     return ids;
   }
 
-  private members(exclude?: WebSocket): Member[] {
+  private members(...exclude: WebSocket[]): Member[] {
     const hostId = this.host()?.sessionId;
     const bySession = new Map<string, Member>();
-    for (const ws of this.sockets(exclude)) {
+    for (const ws of this.sockets(...exclude)) {
       const info = socketInfo(ws);
       if (info && !bySession.has(info.sessionId)) {
         bySession.set(info.sessionId, {
@@ -667,25 +734,25 @@ export class Room extends DurableObject<Env> {
     return [...bySession.values()];
   }
 
-  private snapshot(exclude?: WebSocket): RoomSnapshot {
+  private snapshot(...exclude: WebSocket[]): RoomSnapshot {
     const host = this.host();
-    const hostInfo: HostInfo | null = host ? { name: host.name, connected: !!this.playerSocket(exclude) } : null;
+    const hostInfo: HostInfo | null = host ? { name: host.name, connected: !!this.playerSocket(...exclude) } : null;
     return {
-      members: this.members(exclude),
+      members: this.members(...exclude),
       host: hostInfo,
       nowPlaying: this.nowPlaying(),
-      skip: this.skipState(exclude),
+      skip: this.skipState(...exclude),
       queue: this.queue(),
       serverTime: Date.now(),
     };
   }
 
   /** The state is small, so every change sends the full snapshot to everyone. */
-  private broadcastSnapshot(exclude?: WebSocket): void {
-    const room = this.snapshot(exclude);
+  private broadcastSnapshot(...exclude: WebSocket[]): void {
+    const room = this.snapshot(...exclude);
     const forListener = JSON.stringify({ type: "snapshot", room, player: false } satisfies ServerMessage);
     const forPlayer = JSON.stringify({ type: "snapshot", room, player: true } satisfies ServerMessage);
-    for (const ws of this.sockets(exclude)) {
+    for (const ws of this.sockets(...exclude)) {
       try {
         ws.send(socketInfo(ws)?.player ? forPlayer : forListener);
       } catch {
@@ -694,8 +761,8 @@ export class Room extends DurableObject<Env> {
     }
   }
 
-  private broadcastNotice(message: string, exclude?: WebSocket): void {
-    for (const ws of this.sockets(exclude)) this.send(ws, { type: "notice", message });
+  private broadcastNotice(message: string, ...exclude: WebSocket[]): void {
+    for (const ws of this.sockets(...exclude)) this.send(ws, { type: "notice", message });
   }
 
   private send(ws: WebSocket, message: ServerMessage): void {

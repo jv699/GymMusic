@@ -77,7 +77,8 @@ export function HostPanel({ nowPlaying, serverOffset, request, send, playerState
                 setStuck(false);
                 report("playing", { position });
               } else if (e.data === YT.PlayerState.PAUSED) {
-                report("paused", { position });
+                // A pause while the page is hidden is the phone stopping playback, not the Host.
+                report(document.visibilityState === "hidden" ? "backgrounded" : "paused", { position });
               } else if (e.data === YT.PlayerState.ENDED) {
                 report("ended");
               }
@@ -95,6 +96,25 @@ export function HostPanel({ nowPlaying, serverOffset, request, send, playerState
       mount.replaceChildren();
     };
   }, [report]);
+
+  // When the phone locks or the Host switches apps, iOS stops the player. Tell the room right
+  // away (this may be the last chance before the page is frozen); when the page is back,
+  // report what the player is actually doing.
+  useEffect(() => {
+    const onVisibility = () => {
+      const p = playerRef.current;
+      if (!p || !ready) return;
+      const state = p.getPlayerState();
+      const position = p.getCurrentTime();
+      if (document.visibilityState === "hidden") {
+        if (state === YT.PlayerState.PLAYING || state === YT.PlayerState.BUFFERING) report("backgrounded", { position });
+      } else if (state === YT.PlayerState.PLAYING) {
+        report("playing", { position });
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [ready, report]);
 
   // Let useRoom ask what the player is doing when the socket reconnects.
   useEffect(() => {
@@ -164,6 +184,8 @@ export function HostPanel({ nowPlaying, serverOffset, request, send, playerState
   }
 
   async function control(type: "hostSkip" | "hostPause" | "hostResume" | "releaseHost") {
+    // After the page has been in the background, iOS only allows playback that starts inside a tap.
+    if (type === "hostResume") playerRef.current?.playVideo();
     setBusy(true);
     setError(null);
     const res = await request({ type });
@@ -172,6 +194,7 @@ export function HostPanel({ nowPlaying, serverOffset, request, send, playerState
   }
 
   const needsTap = !!nowPlaying && (!hasPlayed || stuck) && !isPlaying;
+  const pausedInBackground = status === "paused" && nowPlaying?.pauseReason === "background";
 
   return (
     <section className="card host">
@@ -180,7 +203,15 @@ export function HostPanel({ nowPlaying, serverOffset, request, send, playerState
 
       <div className="player-frame" ref={mountRef} />
 
-      {needsTap && (
+      {pausedInBackground && !isPlaying && (
+        <div className="stack-sm">
+          <button className="primary big" onClick={() => control("hostResume")} disabled={busy || !ready}>
+            ▶ Resume
+          </button>
+          <p className="muted small">The music stopped when your phone locked or you left this page.</p>
+        </div>
+      )}
+      {needsTap && !pausedInBackground && (
         <div className="stack-sm">
           <button className="primary big" onClick={startPlaying} disabled={!ready}>
             ▶ Start playing
@@ -194,24 +225,38 @@ export function HostPanel({ nowPlaying, serverOffset, request, send, playerState
       {!nowPlaying && <p className="muted">Waiting for someone to add a song.</p>}
 
       <div className="controls">
-        {status === "paused" ? (
-          <button onClick={() => control("hostResume")} disabled={busy}>Resume</button>
-        ) : (
+        {status !== "paused" ? (
           <button onClick={() => control("hostPause")} disabled={busy || !nowPlaying}>Pause</button>
+        ) : (
+          !pausedInBackground && <button onClick={() => control("hostResume")} disabled={busy}>Resume</button>
         )}
         <button onClick={() => control("hostSkip")} disabled={busy || !nowPlaying}>Skip</button>
-        <button className="ghost" onClick={() => control("releaseHost")} disabled={busy}>Stop hosting</button>
+        <button className="ghost" onClick={() => control("releaseHost")} disabled={busy}>Stop</button>
       </div>
       {error && <p className="error">{error}</p>}
 
-      <p className="muted small">
-        Keep this page open and the screen on. Plugging in is a good idea.
-        {wakeLock === "on" && " (Screen will stay awake.)"}
-        {(wakeLock === "unsupported" || wakeLock === "failed") && " This browser can't keep the screen awake by itself."}
-      </p>
+      <div className="muted small tips">
+        <p>
+          Keep this page open and the screen on. Plugging in is a good idea.
+          {wakeLock === "on" && " The screen will stay awake while this page is open."}
+          {(wakeLock === "unsupported" || wakeLock === "failed") &&
+            " This browser can't keep the screen awake by itself, so turn off auto-lock."}
+        </p>
+        {IS_IOS && (
+          <p>
+            <strong>iPhone:</strong> music stops if you lock the phone or switch apps. While hosting, set
+            Settings › Display &amp; Brightness › Auto-Lock to <em>Never</em>, or use Guided Access
+            (Settings › Accessibility) to keep the phone in Safari.
+          </p>
+        )}
+      </div>
     </section>
   );
 }
+
+/** iPhone/iPad, including iPads that report a Mac user agent. */
+const IS_IOS =
+  /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
 // YT.PlayerState values, usable before the API script has loaded.
 const YT_PLAYING = 1;

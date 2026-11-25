@@ -16,7 +16,9 @@ interface Props {
 function statusText(np: NowPlaying, host: HostInfo | null): string | null {
   switch (np.status) {
     case "paused":
-      return "Paused by the Host";
+      return np.pauseReason === "background"
+        ? "Paused: Host's phone is locked or in another app"
+        : "Paused by the Host";
     case "waiting-for-host":
       return host ? `Waiting for ${host.name} (Host) to reconnect` : "Waiting for someone to become Host";
     case "playing":
@@ -71,9 +73,9 @@ export function NowPlayingCard({ nowPlaying, host, skip, mySessionId, queueLengt
       </div>
       <div className="progress-times muted small">
         <span>{formatDuration(clamped)}</span>
-        {status && <span className="warn">{status}</span>}
         <span>{formatDuration(item.durationSec)}</span>
       </div>
+      {status && <p className="warn small status-line">{status}</p>}
       <button className={`wide skip ${voted ? "voted" : ""}`} onClick={toggleVote} disabled={busy} aria-pressed={voted}>
         {voted ? "You voted to skip" : "Vote to skip"} · {skip.voters.length}/{skip.needed}
       </button>

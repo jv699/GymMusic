@@ -2,7 +2,7 @@
 import type { ClientMessage, PlayerEventType, PlayerState } from "../shared/protocol";
 
 const MAX_MESSAGE_LENGTH = 2048;
-const PLAYER_EVENTS: readonly PlayerEventType[] = ["playing", "paused", "ended", "error"];
+const PLAYER_EVENTS: readonly PlayerEventType[] = ["playing", "paused", "backgrounded", "ended", "error"];
 const PLAYER_STATES: readonly PlayerState["state"][] = ["playing", "paused", "ended"];
 
 const isPosition = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v < 86_400;
@@ -36,6 +36,10 @@ export function parseClientMessage(text: string): ClientMessage | null {
       return typeof m.videoId === "string" ? { type: "add", requestId, videoId: m.videoId } : null;
     case "remove":
       return typeof m.itemId === "string" ? { type: "remove", requestId, itemId: m.itemId } : null;
+    case "kick":
+      return typeof m.sessionId === "string" && m.sessionId.length <= 64
+        ? { type: "kick", requestId, sessionId: m.sessionId }
+        : null;
     case "claimHost":
       return typeof m.pin === "string" && m.pin.length <= 64 ? { type: "claimHost", requestId, pin: m.pin } : null;
     case "resumeHost": {

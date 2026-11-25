@@ -59,7 +59,8 @@ async function handleSearch(request: Request, env: Env): Promise<Response> {
     return Response.json({ ok: false, reason: "unauthorized", message: "Please join again." }, { status: 401 });
   }
   const q = new URL(request.url).searchParams.get("q");
-  return Response.json(await room(env).search(session.sessionId, q));
+  const result = await room(env).search(session.sessionId, q);
+  return Response.json(result, { status: !result.ok && result.reason === "unauthorized" ? 401 : 200 });
 }
 
 async function handleSocket(request: Request, env: Env): Promise<Response> {
