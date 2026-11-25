@@ -46,3 +46,23 @@ export function lastName(): string {
     return "";
   }
 }
+
+/** Whether this tab is the Host's player. Per-tab (sessionStorage) so a reload can resume hosting. */
+const PLAYER_TAB_KEY = "gymmusic.playerTab";
+
+export function loadPlayerTab(): boolean {
+  try {
+    return sessionStorage.getItem(PLAYER_TAB_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function savePlayerTab(value: boolean): void {
+  try {
+    if (value) sessionStorage.setItem(PLAYER_TAB_KEY, "1");
+    else sessionStorage.removeItem(PLAYER_TAB_KEY);
+  } catch {
+    // ignore
+  }
+}

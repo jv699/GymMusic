@@ -1,6 +1,6 @@
 import { CLOSE_UNAUTHORIZED, WS_PROTOCOL } from "../shared/protocol";
 import { ConfigError, verifyToken } from "./auth";
-import { NAME_HEADER, SESSION_HEADER } from "./room";
+import { IP_HEADER, NAME_HEADER, SESSION_HEADER } from "./room";
 
 export { Room } from "./room";
 
@@ -62,6 +62,7 @@ async function handleSocket(request: Request, env: Env): Promise<Response> {
   const headers = new Headers(request.headers);
   headers.set(SESSION_HEADER, session.sessionId);
   headers.set(NAME_HEADER, encodeURIComponent(session.name));
+  headers.set(IP_HEADER, request.headers.get("CF-Connecting-IP") ?? "unknown");
   return room(env).fetch(new Request(request.url, { headers }));
 }
 

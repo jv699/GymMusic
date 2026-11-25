@@ -43,6 +43,13 @@ describe("duplicateReason", () => {
     );
   });
 
+  it("says 'just played' for a song that finished under a minute ago", () => {
+    const lastFinished = { item: item("aaaaaaaaaaa", "Fay"), finishedAt: now - 20_000 };
+    expect(duplicateReason("aaaaaaaaaaa", { ...empty, lastFinished }, now)).toBe(
+      "That just played (added by Fay). It can be added again in 120 min.",
+    );
+  });
+
   it("allows a song that finished exactly 120 minutes ago", () => {
     const lastFinished = { item: item("aaaaaaaaaaa"), finishedAt: now - 120 * MIN };
     expect(duplicateReason("aaaaaaaaaaa", { ...empty, lastFinished }, now)).toBeNull();

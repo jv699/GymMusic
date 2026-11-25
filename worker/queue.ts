@@ -22,9 +22,10 @@ export function duplicateReason(
   const windowMs = CONFIG.duplicateWindowMinutes * 60_000;
   if (state.lastFinished && now - state.lastFinished.finishedAt < windowMs) {
     const { item, finishedAt } = state.lastFinished;
-    const ago = Math.max(1, Math.round((now - finishedAt) / 60_000));
+    const ago = Math.floor((now - finishedAt) / 60_000);
     const wait = Math.max(1, Math.ceil((finishedAt + windowMs - now) / 60_000));
-    return `That played ${ago} min ago (added by ${item.addedBy.name}). It can be added again in ${wait} min.`;
+    const when = ago < 1 ? "just played" : `played ${ago} min ago`;
+    return `That ${when} (added by ${item.addedBy.name}). It can be added again in ${wait} min.`;
   }
   return null;
 }

@@ -1,22 +1,45 @@
-import type { NowPlaying } from "../shared/protocol";
+import type { HostInfo, NowPlaying } from "../shared/protocol";
 import { formatDuration } from "./format";
+import { useNow } from "./useNow";
 
-const STATUS_TEXT = {
-  playing: null,
-  paused: "Paused by the Host",
-  "waiting-for-host": "Waiting for the Host to reconnect",
-} as const;
+interface Props {
+  nowPlaying: NowPlaying | null;
+  host: HostInfo | null;
+  queueLength: number;
+  serverOffset: number;
+}
 
-export function NowPlayingCard({ nowPlaying }: { nowPlaying: NowPlaying | null }) {
+function statusText(np: NowPlaying, host: HostInfo | null): string | null {
+  switch (np.status) {
+    case "paused":
+      return "Paused by the Host";
+    case "waiting-for-host":
+      return host ? `Waiting for ${host.name} (Host) to reconnect` : "Waiting for someone to become Host";
+    case "playing":
+      return np.startedAt === null ? "Starting…" : null;
+  }
+}
+
+export function NowPlayingCard({ nowPlaying, host, queueLength, serverOffset }: Props) {
+  const ticking = nowPlaying?.status === "playing" && nowPlaying.startedAt !== null;
+  const now = useNow(ticking) + serverOffset;
+
   if (!nowPlaying) {
     return (
       <section className="card">
         <h2>Now playing</h2>
-        <p className="muted">Nothing is playing. Add a song below.</p>
+        <p className="muted">
+          {queueLength > 0 && !host ? "Songs are queued. Waiting for someone to become Host." : "Nothing is playing. Add a song below."}
+        </p>
       </section>
     );
   }
-  const { item, status } = nowPlaying;
+
+  const { item } = nowPlaying;
+  const position = ticking ? (now - nowPlaying.startedAt!) / 1000 : nowPlaying.pausedAtPosition;
+  const clamped = Math.min(item.durationSec, Math.max(0, position));
+  const status = statusText(nowPlaying, host);
+
   return (
     <section className="card">
       <h2>Now playing</h2>
@@ -24,12 +47,17 @@ export function NowPlayingCard({ nowPlaying }: { nowPlaying: NowPlaying | null }
         <img src={item.thumbnailUrl} alt="" className="thumb large" />
         <div className="song-text">
           <strong className="title">{item.title}</strong>
-          <span className="muted">
-            {item.channel} · {formatDuration(item.durationSec)}
-          </span>
+          <span className="muted">{item.channel}</span>
           <span className="muted">Added by {item.addedBy.name}</span>
-          {STATUS_TEXT[status] && <span className="warn">{STATUS_TEXT[status]}</span>}
         </div>
+      </div>
+      <div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={item.durationSec} aria-valuenow={Math.round(clamped)}>
+        <div className="progress-fill" style={{ width: `${(clamped / item.durationSec) * 100}%` }} />
+      </div>
+      <div className="progress-times muted small">
+        <span>{formatDuration(clamped)}</span>
+        {status && <span className="warn">{status}</span>}
+        <span>{formatDuration(item.durationSec)}</span>
       </div>
     </section>
   );

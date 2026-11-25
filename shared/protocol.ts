@@ -44,16 +44,49 @@ export interface NowPlaying {
   pausedAtPosition: number;
 }
 
+export interface HostInfo {
+  name: string;
+  /** Whether the Host's player tab is connected right now. */
+  connected: boolean;
+}
+
 export interface RoomSnapshot {
   members: Member[];
+  host: HostInfo | null;
   nowPlaying: NowPlaying | null;
   queue: QueueItem[];
+  /** Server clock when sent, so clients can correct for their own clock being off. */
+  serverTime: number;
 }
+
+/** What the Host's YouTube player is doing, reported when its tab reconnects. */
+export interface PlayerState {
+  itemId: string;
+  state: "playing" | "paused" | "ended";
+  position: number;
+}
+
+export type PlayerEventType = "playing" | "paused" | "ended" | "error";
 
 /** Messages the browser sends. `requestId` lets the server reply to just that request. */
 export type ClientMessage =
   | { type: "add"; requestId: string; videoId: string }
-  | { type: "remove"; requestId: string; itemId: string };
+  | { type: "remove"; requestId: string; itemId: string }
+  | { type: "claimHost"; requestId: string; pin: string }
+  /** The Host's player tab reconnected; carries what its player is doing. */
+  | { type: "resumeHost"; requestId: string; player: PlayerState | null }
+  | { type: "releaseHost"; requestId: string }
+  | { type: "hostSkip"; requestId: string }
+  | { type: "hostPause"; requestId: string }
+  | { type: "hostResume"; requestId: string }
+  | {
+      type: "playerEvent";
+      requestId: string;
+      itemId: string;
+      event: PlayerEventType;
+      position?: number;
+      errorCode?: number;
+    };
 
 /** Distributive Omit so each union member keeps its own fields. */
 export type ClientRequest = ClientMessage extends infer M ? (M extends ClientMessage ? Omit<M, "requestId"> : never) : never;
@@ -64,7 +97,8 @@ export interface RequestResult {
 }
 
 export type ServerMessage =
-  | { type: "snapshot"; room: RoomSnapshot }
+  /** `player` is true only on the socket of the Host tab that should make sound. */
+  | { type: "snapshot"; room: RoomSnapshot; player: boolean }
   | ({ type: "result"; requestId: string } & RequestResult)
   | { type: "notice"; message: string };
 

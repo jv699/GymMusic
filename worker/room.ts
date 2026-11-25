@@ -1,8 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import type {
+  ClientMessage,
+  HostInfo,
   JoinResponse,
   Member,
   NowPlaying,
+  PlayerState,
   QueueItem,
   RoomSnapshot,
   ServerMessage,
@@ -19,15 +22,32 @@ import { lookupVideo } from "./youtube";
 interface SocketInfo {
   sessionId: string;
   name: string;
+  ip: string;
+  /** True only for the one Host tab whose YouTube player makes sound. */
+  player: boolean;
+}
+
+/** Who holds the Host role. Persisted, so the role survives the Host's tab reconnecting. */
+interface HostRecord {
+  sessionId: string;
+  name: string;
 }
 
 /** Headers the Worker sets after verifying the token. Never trusted from the client directly. */
 export const SESSION_HEADER = "X-GymMusic-Session";
 export const NAME_HEADER = "X-GymMusic-Name";
+export const IP_HEADER = "X-GymMusic-IP";
+
+type Reply = (ok: boolean, message: string) => void;
 
 /**
  * The single room. Owns all state and is the source of truth.
  * Uses the WebSocket Hibernation API so idle connections cost nothing.
+ *
+ * Playback model: the server decides what's playing. The Host's player tab follows the
+ * snapshot and reports what its YouTube player does (playing / paused / ended / error);
+ * the server advances the queue in response. Every player event names the item it's
+ * about, so late or duplicate events can't skip the wrong song.
  */
 export class Room extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -110,7 +130,12 @@ export class Room extends DurableObject<Env> {
     }
 
     const { 0: client, 1: server } = new WebSocketPair();
-    const info: SocketInfo = { sessionId, name: decodeURIComponent(name) };
+    const info: SocketInfo = {
+      sessionId,
+      name: decodeURIComponent(name),
+      ip: request.headers.get(IP_HEADER) ?? "unknown",
+      player: false,
+    };
     this.ctx.acceptWebSocket(server, [sessionId]);
     server.serializeAttachment(info);
     this.broadcastSnapshot();
@@ -123,20 +148,34 @@ export class Room extends DurableObject<Env> {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    const info = ws.deserializeAttachment() as SocketInfo | null;
+    const info = socketInfo(ws);
     const msg = typeof message === "string" ? parseClientMessage(message) : null;
     if (!info || !msg) {
       this.send(ws, { type: "notice", message: "The app sent something the server didn't understand. Try reloading." });
       return;
     }
-    const reply = (ok: boolean, text: string) =>
-      this.send(ws, { type: "result", requestId: msg.requestId, ok, message: text });
+    const reply: Reply = (ok, text) => this.send(ws, { type: "result", requestId: msg.requestId, ok, message: text });
+    await this.handle(ws, info, msg, reply);
+  }
 
+  private async handle(ws: WebSocket, info: SocketInfo, msg: ClientMessage, reply: Reply): Promise<void> {
     switch (msg.type) {
       case "add":
         return this.addSong(info, msg.videoId, reply);
       case "remove":
         return this.removeSong(info, msg.itemId, reply);
+      case "claimHost":
+        return this.claimHost(ws, info, msg.pin, reply);
+      case "resumeHost":
+        return this.resumeHost(ws, info, msg.player, reply);
+      case "releaseHost":
+        return this.releaseHost(info, reply);
+      case "hostSkip":
+      case "hostPause":
+      case "hostResume":
+        return this.hostControl(info, msg.type, reply);
+      case "playerEvent":
+        return this.playerEvent(info, msg);
     }
   }
 
@@ -155,6 +194,18 @@ export class Room extends DurableObject<Env> {
       ws.close(code === 1005 || code === 1006 ? 1000 : code);
     } catch {
       // Already closed.
+    }
+    // If the Host's player tab went away, everyone should see that rather than a frozen progress bar.
+    if (socketInfo(ws)?.player && !this.playerSocket(ws)) {
+      const np = this.nowPlaying();
+      if (np && np.status !== "waiting-for-host") {
+        this.setNowPlaying({
+          ...np,
+          status: "waiting-for-host",
+          startedAt: null,
+          pausedAtPosition: position(np, Date.now()),
+        });
+      }
     }
     this.broadcastSnapshot(ws);
   }
@@ -187,7 +238,8 @@ export class Room extends DurableObject<Env> {
       item.videoId,
       JSON.stringify(item),
     );
-    // Starting playback when a Host is connected arrives in step 4.
+    // Nothing playing and a Host is ready: start it right away.
+    if (!this.nowPlaying() && this.playerSocket()) this.startNext();
     this.broadcastSnapshot();
     reply(true, `Added “${item.title}”.`);
   }
@@ -195,7 +247,7 @@ export class Room extends DurableObject<Env> {
   private removeSong(who: SocketInfo, itemId: string, reply: Reply): void {
     const item = this.queueItem(itemId);
     if (!item) return reply(false, "That song is no longer in the queue.");
-    if (item.addedBy.sessionId !== who.sessionId && this.hostSessionId() !== who.sessionId) {
+    if (item.addedBy.sessionId !== who.sessionId && this.host()?.sessionId !== who.sessionId) {
       return reply(false, "You can only remove songs you added.");
     }
     this.ctx.storage.sql.exec("DELETE FROM queue WHERE id = ?", itemId);
@@ -215,7 +267,180 @@ export class Room extends DurableObject<Env> {
     );
   }
 
-  // ---- Storage reads -----------------------------------------------------
+  // ---- Host role -----------------------------------------------------------
+
+  private async claimHost(ws: WebSocket, who: SocketInfo, pin: string, reply: Reply): Promise<void> {
+    const hostPin = this.env.HOST_PIN;
+    if (!hostPin) return reply(false, "Hosting isn't set up on the server yet.");
+    if (this.isRateLimited(who.ip)) return reply(false, "Too many wrong attempts. Try again in a few minutes.");
+    if (!(await secretEquals(pin, hostPin))) {
+      this.recordAuthFailure(who.ip);
+      return reply(false, "Wrong PIN.");
+    }
+    if (ws.readyState !== WebSocket.OPEN) return;
+
+    const previous = this.host();
+    this.setMeta<HostRecord>("host", { sessionId: who.sessionId, name: who.name });
+    this.makePlayer(ws);
+    if (previous && previous.sessionId !== who.sessionId) {
+      for (const s of this.ctx.getWebSockets(previous.sessionId)) {
+        this.send(s, { type: "notice", message: `${who.name} took over as Host.` });
+      }
+    }
+    this.reconcilePlayback(null);
+    this.broadcastSnapshot();
+    reply(true, "You're the Host.");
+  }
+
+  /** The Host's player tab reconnected (no PIN needed: the role belongs to their session). */
+  private resumeHost(ws: WebSocket, who: SocketInfo, player: PlayerState | null, reply: Reply): void {
+    const host = this.host();
+    if (host?.sessionId !== who.sessionId) {
+      return reply(false, host ? `${host.name} is the Host now.` : "You're no longer the Host.");
+    }
+    this.makePlayer(ws);
+    this.reconcilePlayback(player);
+    this.broadcastSnapshot();
+    reply(true, "Reconnected as Host.");
+  }
+
+  private releaseHost(who: SocketInfo, reply: Reply): void {
+    if (this.host()?.sessionId !== who.sessionId) return reply(false, "You aren't the Host.");
+    this.setMeta("host", null);
+    this.makePlayer(null);
+    const np = this.nowPlaying();
+    if (np) {
+      this.setNowPlaying({ ...np, status: "waiting-for-host", startedAt: null, pausedAtPosition: position(np, Date.now()) });
+    }
+    this.broadcastSnapshot();
+    reply(true, "You stopped hosting.");
+  }
+
+  private hostControl(who: SocketInfo, action: "hostSkip" | "hostPause" | "hostResume", reply: Reply): void {
+    if (this.host()?.sessionId !== who.sessionId) return reply(false, "Only the Host can do that.");
+    const np = this.nowPlaying();
+    if (!np) return reply(false, "Nothing is playing.");
+    const now = Date.now();
+
+    if (action === "hostSkip") {
+      this.advance();
+      this.broadcastSnapshot();
+      return reply(true, `Skipped “${np.item.title}”.`);
+    }
+    if (action === "hostPause" && np.status === "playing") {
+      this.setNowPlaying({ ...np, status: "paused", startedAt: null, pausedAtPosition: position(np, now) });
+    } else if (action === "hostResume" && np.status === "paused") {
+      // startedAt is refined when the player reports it's actually playing.
+      this.setNowPlaying({ ...np, status: "playing", startedAt: now - np.pausedAtPosition * 1000 });
+    }
+    this.broadcastSnapshot();
+    reply(true, action === "hostPause" ? "Paused." : "Resumed.");
+  }
+
+  /** Reports from the Host's YouTube player. Only the player tab counts, and only for the current item. */
+  private playerEvent(who: SocketInfo, msg: Extract<ClientMessage, { type: "playerEvent" }>): void {
+    if (!who.player) return;
+    const np = this.nowPlaying();
+    if (!np || np.item.id !== msg.itemId) return; // stale or duplicate event
+    const now = Date.now();
+
+    switch (msg.event) {
+      case "playing":
+        this.setNowPlaying({ ...np, status: "playing", startedAt: now - (msg.position ?? 0) * 1000 });
+        break;
+      case "paused":
+        this.setNowPlaying({
+          ...np,
+          status: "paused",
+          startedAt: null,
+          pausedAtPosition: msg.position ?? position(np, now),
+        });
+        break;
+      case "ended":
+        this.advance();
+        break;
+      case "error":
+        console.warn("Player error", msg.errorCode, np.item.videoId);
+        this.broadcastNotice(`Couldn't play “${np.item.title}”, so it was skipped.`);
+        this.advance();
+        break;
+    }
+    this.broadcastSnapshot();
+  }
+
+  /** Make `ws` the only player socket (or none). */
+  private makePlayer(ws: WebSocket | null): void {
+    for (const s of this.ctx.getWebSockets()) {
+      const info = socketInfo(s);
+      if (info && info.player !== (s === ws)) s.serializeAttachment({ ...info, player: s === ws });
+    }
+  }
+
+  /**
+   * A player tab just took charge. If it reports it's mid-song on the current item (it
+   * kept playing through a network blip), trust its position; otherwise start the current
+   * song from the beginning, or start the next one if nothing is playing.
+   */
+  private reconcilePlayback(player: PlayerState | null): void {
+    const np = this.nowPlaying();
+    if (!np) {
+      this.startNext();
+      return;
+    }
+    const now = Date.now();
+    if (player && player.itemId === np.item.id) {
+      if (player.state === "ended") {
+        this.advance();
+      } else if (player.state === "playing") {
+        this.setNowPlaying({ ...np, status: "playing", startedAt: now - player.position * 1000 });
+      } else {
+        this.setNowPlaying({ ...np, status: "paused", startedAt: null, pausedAtPosition: player.position });
+      }
+      return;
+    }
+    this.setNowPlaying({ ...np, status: "playing", startedAt: null, pausedAtPosition: 0 });
+  }
+
+  // ---- Playback --------------------------------------------------------------
+
+  /** Move the current song to history and start the next one. */
+  private advance(): void {
+    const current = this.nowPlaying();
+    if (current) {
+      const sql = this.ctx.storage.sql;
+      sql.exec(
+        "INSERT INTO history (video_id, finished_at, data) VALUES (?, ?, ?)",
+        current.item.videoId,
+        Date.now(),
+        JSON.stringify(current.item),
+      );
+      sql.exec(
+        "DELETE FROM history WHERE seq NOT IN (SELECT seq FROM history ORDER BY seq DESC LIMIT ?)",
+        CONFIG.historyLength,
+      );
+    }
+    this.startNext();
+  }
+
+  /** Pop the head of the queue into now-playing (or clear it if the queue is empty). */
+  private startNext(): void {
+    const row = this.ctx.storage.sql
+      .exec<{ id: string; data: string }>("SELECT id, data FROM queue ORDER BY seq LIMIT 1")
+      .toArray()[0];
+    if (!row) {
+      this.setNowPlaying(null);
+      return;
+    }
+    this.ctx.storage.sql.exec("DELETE FROM queue WHERE id = ?", row.id);
+    this.setNowPlaying({
+      item: JSON.parse(row.data) as QueueItem,
+      status: this.playerSocket() ? "playing" : "waiting-for-host",
+      startedAt: null, // set when the player reports it's actually playing
+      pausedAtPosition: 0,
+    });
+  }
+
+  // ---- Storage ---------------------------------------------------------------
 
   private queue(): QueueItem[] {
     return this.ctx.storage.sql
@@ -243,13 +468,29 @@ export class Room extends DurableObject<Env> {
     return this.getMeta<NowPlaying>("nowPlaying");
   }
 
-  private hostSessionId(): string | null {
-    return this.getMeta<string>("hostSessionId");
+  private setNowPlaying(value: NowPlaying | null): void {
+    this.setMeta("nowPlaying", value);
+  }
+
+  private host(): HostRecord | null {
+    return this.getMeta<HostRecord>("host");
   }
 
   private getMeta<T>(key: string): T | null {
     const rows = this.ctx.storage.sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", key).toArray();
     return rows[0] ? (JSON.parse(rows[0].value) as T) : null;
+  }
+
+  private setMeta<T>(key: string, value: T | null): void {
+    if (value === null) {
+      this.ctx.storage.sql.exec("DELETE FROM meta WHERE key = ?", key);
+    } else {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        key,
+        JSON.stringify(value),
+      );
+    }
   }
 
   // ---- State broadcast ---------------------------------------------------
@@ -261,11 +502,15 @@ export class Room extends DurableObject<Env> {
       .filter((ws) => ws !== exclude && ws.readyState === WebSocket.OPEN);
   }
 
+  private playerSocket(exclude?: WebSocket): WebSocket | null {
+    return this.sockets(exclude).find((ws) => socketInfo(ws)?.player) ?? null;
+  }
+
   private members(exclude?: WebSocket): Member[] {
-    const hostId = this.hostSessionId();
+    const hostId = this.host()?.sessionId;
     const bySession = new Map<string, Member>();
     for (const ws of this.sockets(exclude)) {
-      const info = ws.deserializeAttachment() as SocketInfo | null;
+      const info = socketInfo(ws);
       if (info && !bySession.has(info.sessionId)) {
         bySession.set(info.sessionId, {
           sessionId: info.sessionId,
@@ -278,19 +523,33 @@ export class Room extends DurableObject<Env> {
   }
 
   private snapshot(exclude?: WebSocket): RoomSnapshot {
-    return { members: this.members(exclude), nowPlaying: this.nowPlaying(), queue: this.queue() };
+    const host = this.host();
+    const hostInfo: HostInfo | null = host ? { name: host.name, connected: !!this.playerSocket(exclude) } : null;
+    return {
+      members: this.members(exclude),
+      host: hostInfo,
+      nowPlaying: this.nowPlaying(),
+      queue: this.queue(),
+      serverTime: Date.now(),
+    };
   }
 
   /** The state is small, so every change sends the full snapshot to everyone. */
   private broadcastSnapshot(exclude?: WebSocket): void {
-    const text = JSON.stringify({ type: "snapshot", room: this.snapshot(exclude) } satisfies ServerMessage);
+    const room = this.snapshot(exclude);
+    const forListener = JSON.stringify({ type: "snapshot", room, player: false } satisfies ServerMessage);
+    const forPlayer = JSON.stringify({ type: "snapshot", room, player: true } satisfies ServerMessage);
     for (const ws of this.sockets(exclude)) {
       try {
-        ws.send(text);
+        ws.send(socketInfo(ws)?.player ? forPlayer : forListener);
       } catch {
         // Socket died between the check and the send; its close handler will clean up.
       }
     }
+  }
+
+  private broadcastNotice(message: string): void {
+    for (const ws of this.sockets()) this.send(ws, { type: "notice", message });
   }
 
   private send(ws: WebSocket, message: ServerMessage): void {
@@ -302,4 +561,14 @@ export class Room extends DurableObject<Env> {
   }
 }
 
-type Reply = (ok: boolean, message: string) => void;
+function socketInfo(ws: WebSocket): SocketInfo | null {
+  return ws.deserializeAttachment() as SocketInfo | null;
+}
+
+/** Current playback position in seconds. */
+function position(np: NowPlaying, now: number): number {
+  if (np.status === "playing" && np.startedAt !== null) {
+    return Math.min(np.item.durationSec, Math.max(0, (now - np.startedAt) / 1000));
+  }
+  return np.pausedAtPosition;
+}

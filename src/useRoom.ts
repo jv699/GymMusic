@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { ClientRequest, RequestResult, RoomSnapshot, ServerMessage } from "../shared/protocol";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import type { ClientRequest, PlayerState, RequestResult, RoomSnapshot, ServerMessage } from "../shared/protocol";
 import { CLOSE_UNAUTHORIZED, PING, PONG, WS_PROTOCOL } from "../shared/protocol";
+import { loadPlayerTab, savePlayerTab } from "./session";
 
 export type ConnectionStatus = "connecting" | "open" | "reconnecting";
 
@@ -28,18 +29,59 @@ function nextRequestId(): string {
  *
  * Returns the latest room snapshot plus `request`, which sends an action and resolves
  * with the server's reply to that specific action.
+ *
+ * Also tracks whether this tab is the Host's player. The server says so in each snapshot;
+ * the flag is kept in sessionStorage so that after a reconnect or reload this tab asks to
+ * resume hosting, reporting what its player is doing via `playerStateRef`.
  */
-export function useRoom(token: string, onUnauthorized: () => void) {
+export function useRoom(
+  token: string,
+  onUnauthorized: () => void,
+  playerStateRef: RefObject<(() => PlayerState | null) | null>,
+) {
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [isPlayerTab, setIsPlayerTab] = useState(loadPlayerTab);
+  /** serverTime - localTime, so progress bars are right even if this phone's clock is off. */
+  const [serverOffset, setServerOffset] = useState(0);
   const onUnauthorizedRef = useRef(onUnauthorized);
   const socketRef = useRef<WebSocket | null>(null);
   const pendingRef = useRef(new Map<string, Pending>());
+  const isPlayerTabRef = useRef(isPlayerTab);
 
   useEffect(() => {
     onUnauthorizedRef.current = onUnauthorized;
   }, [onUnauthorized]);
+
+  const setPlayerTab = useCallback((value: boolean) => {
+    isPlayerTabRef.current = value;
+    savePlayerTab(value);
+    setIsPlayerTab(value);
+  }, []);
+
+  /** Send an action and wait for the server's reply to it. */
+  const request = useCallback((message: ClientRequest): Promise<RequestResult> => {
+    const ws = socketRef.current;
+    if (ws?.readyState !== WebSocket.OPEN) {
+      return Promise.resolve({ ok: false, message: "Not connected yet. Try again in a moment." });
+    }
+    const requestId = nextRequestId();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingRef.current.delete(requestId);
+        resolve({ ok: false, message: "The server didn't answer. Try again." });
+      }, REQUEST_TIMEOUT_MS);
+      pendingRef.current.set(requestId, { resolve, timer });
+      ws.send(JSON.stringify({ ...message, requestId }));
+    });
+  }, []);
+
+  /** Fire-and-forget (player events): no reply expected. Dropped if offline. */
+  const send = useCallback((message: ClientRequest): void => {
+    const ws = socketRef.current;
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ ...message, requestId: nextRequestId() }));
+  }, []);
 
   useEffect(() => {
     let stopped = false;
@@ -47,6 +89,8 @@ export function useRoom(token: string, onUnauthorized: () => void) {
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let pingTimer: ReturnType<typeof setInterval> | undefined;
     let pongTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Whether the server has confirmed this tab as the player on the current socket. */
+    let playerConfirmed = false;
     const pending = pendingRef.current;
 
     const failPending = () => {
@@ -109,6 +153,15 @@ export function useRoom(token: string, onUnauthorized: () => void) {
       switch (msg.type) {
         case "snapshot":
           setRoom(msg.room);
+          setServerOffset(msg.room.serverTime - Date.now());
+          if (msg.player) {
+            playerConfirmed = true;
+            if (!isPlayerTabRef.current) setPlayerTab(true);
+          } else if (playerConfirmed) {
+            // We were the player on this connection and now aren't: released or taken over.
+            playerConfirmed = false;
+            setPlayerTab(false);
+          }
           break;
         case "notice":
           setNotice(msg.message);
@@ -133,9 +186,18 @@ export function useRoom(token: string, onUnauthorized: () => void) {
 
       ws.onopen = () => {
         attempt = 0;
+        playerConfirmed = false;
         setStatus("open");
         stopKeepalive();
         pingTimer = setInterval(ping, PING_INTERVAL_MS);
+        if (isPlayerTabRef.current) {
+          void request({ type: "resumeHost", player: playerStateRef.current?.() ?? null }).then((res) => {
+            if (!res.ok && socketRef.current === ws) {
+              setPlayerTab(false);
+              setNotice(res.message);
+            }
+          });
+        }
       };
       ws.onmessage = (event) => handleMessage(event.data);
       ws.onclose = (event) => {
@@ -177,23 +239,8 @@ export function useRoom(token: string, onUnauthorized: () => void) {
       window.removeEventListener("online", reconnectNow);
       abandon();
     };
-  }, [token]);
+  }, [token, request, setPlayerTab, playerStateRef]);
 
-  const request = useCallback((message: ClientRequest): Promise<RequestResult> => {
-    const ws = socketRef.current;
-    if (ws?.readyState !== WebSocket.OPEN) {
-      return Promise.resolve({ ok: false, message: "Not connected yet. Try again in a moment." });
-    }
-    const requestId = nextRequestId();
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        pendingRef.current.delete(requestId);
-        resolve({ ok: false, message: "The server didn't answer. Try again." });
-      }, REQUEST_TIMEOUT_MS);
-      pendingRef.current.set(requestId, { resolve, timer });
-      ws.send(JSON.stringify({ ...message, requestId }));
-    });
-  }, []);
-
-  return { status, room, notice, dismissNotice: () => setNotice(null), request };
+  const dismissNotice = useCallback(() => setNotice(null), []);
+  return { status, room, notice, dismissNotice, request, send, isPlayerTab, serverOffset };
 }

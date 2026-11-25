@@ -36,3 +36,60 @@ describe("parseClientMessage", () => {
     expect(parseClientMessage(text)).toBeNull();
   });
 });
+
+describe("parseClientMessage: host messages", () => {
+  it("parses claimHost and the no-argument controls", () => {
+    expect(parseClientMessage('{"type":"claimHost","requestId":"r","pin":"1234"}')).toEqual({
+      type: "claimHost",
+      requestId: "r",
+      pin: "1234",
+    });
+    for (const type of ["releaseHost", "hostSkip", "hostPause", "hostResume"]) {
+      expect(parseClientMessage(JSON.stringify({ type, requestId: "r", extra: 1 }))).toEqual({ type, requestId: "r" });
+    }
+  });
+
+  it("parses resumeHost with and without player state", () => {
+    expect(parseClientMessage('{"type":"resumeHost","requestId":"r","player":null}')).toEqual({
+      type: "resumeHost",
+      requestId: "r",
+      player: null,
+    });
+    expect(parseClientMessage('{"type":"resumeHost","requestId":"r"}')).toEqual({
+      type: "resumeHost",
+      requestId: "r",
+      player: null,
+    });
+    expect(
+      parseClientMessage('{"type":"resumeHost","requestId":"r","player":{"itemId":"i","state":"playing","position":12.5}}'),
+    ).toEqual({ type: "resumeHost", requestId: "r", player: { itemId: "i", state: "playing", position: 12.5 } });
+  });
+
+  it("parses playerEvent with optional fields", () => {
+    expect(parseClientMessage('{"type":"playerEvent","requestId":"r","itemId":"i","event":"ended"}')).toEqual({
+      type: "playerEvent",
+      requestId: "r",
+      itemId: "i",
+      event: "ended",
+    });
+    expect(
+      parseClientMessage('{"type":"playerEvent","requestId":"r","itemId":"i","event":"error","errorCode":150}'),
+    ).toMatchObject({ event: "error", errorCode: 150 });
+    expect(
+      parseClientMessage('{"type":"playerEvent","requestId":"r","itemId":"i","event":"playing","position":3}'),
+    ).toMatchObject({ event: "playing", position: 3 });
+  });
+
+  it.each([
+    ["claimHost without pin", '{"type":"claimHost","requestId":"r"}'],
+    ["claimHost with numeric pin", '{"type":"claimHost","requestId":"r","pin":1234}'],
+    ["resumeHost with bad state", '{"type":"resumeHost","requestId":"r","player":{"itemId":"i","state":"dancing","position":1}}'],
+    ["resumeHost with negative position", '{"type":"resumeHost","requestId":"r","player":{"itemId":"i","state":"paused","position":-1}}'],
+    ["resumeHost with string player", '{"type":"resumeHost","requestId":"r","player":"x"}'],
+    ["playerEvent unknown event", '{"type":"playerEvent","requestId":"r","itemId":"i","event":"exploded"}'],
+    ["playerEvent without itemId", '{"type":"playerEvent","requestId":"r","event":"ended"}'],
+    ["playerEvent NaN-ish position", '{"type":"playerEvent","requestId":"r","itemId":"i","event":"playing","position":"3"}'],
+  ])("rejects %s", (_label, text) => {
+    expect(parseClientMessage(text)).toBeNull();
+  });
+});

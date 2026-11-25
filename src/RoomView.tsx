@@ -1,4 +1,8 @@
+import { useEffect, useRef } from "react";
+import type { PlayerState } from "../shared/protocol";
 import { AddSong } from "./AddSong";
+import { HostPanel } from "./host/HostPanel";
+import { HostClaim } from "./HostClaim";
 import { NowPlayingCard } from "./NowPlayingCard";
 import { QueueList } from "./QueueList";
 import type { StoredSession } from "./session";
@@ -10,6 +14,8 @@ const STATUS_LABEL: Record<ConnectionStatus, string> = {
   reconnecting: "Reconnecting…",
 };
 
+const NOTICE_MS = 8000;
+
 export function RoomView({
   session,
   onLeave,
@@ -19,9 +25,21 @@ export function RoomView({
   onLeave: () => void;
   onUnauthorized: () => void;
 }) {
-  const { status, room, notice, dismissNotice, request } = useRoom(session.token, onUnauthorized);
+  const playerStateRef = useRef<(() => PlayerState | null) | null>(null);
+  const { status, room, notice, dismissNotice, request, send, isPlayerTab, serverOffset } = useRoom(
+    session.token,
+    onUnauthorized,
+    playerStateRef,
+  );
   const members = room?.members ?? [];
   const amHost = members.some((m) => m.sessionId === session.sessionId && m.isHost);
+
+  // Notices fade out on their own.
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(dismissNotice, NOTICE_MS);
+    return () => clearTimeout(t);
+  }, [notice, dismissNotice]);
 
   return (
     <main className="app">
@@ -32,10 +50,26 @@ export function RoomView({
       </header>
 
       {notice && (
-        <p className="banner" onClick={dismissNotice}>{notice}</p>
+        <p className="banner" role="status" onClick={dismissNotice}>{notice}</p>
       )}
 
-      <NowPlayingCard nowPlaying={room?.nowPlaying ?? null} />
+      <NowPlayingCard
+        nowPlaying={room?.nowPlaying ?? null}
+        host={room?.host ?? null}
+        queueLength={room?.queue.length ?? 0}
+        serverOffset={serverOffset}
+      />
+
+      {isPlayerTab && (
+        <HostPanel
+          nowPlaying={room?.nowPlaying ?? null}
+          serverOffset={serverOffset}
+          request={request}
+          send={send}
+          playerStateRef={playerStateRef}
+        />
+      )}
+
       <AddSong request={request} />
       <QueueList queue={room?.queue ?? []} mySessionId={session.sessionId} amHost={amHost} request={request} />
 
@@ -51,6 +85,10 @@ export function RoomView({
           ))}
         </ul>
       </section>
+
+      {!isPlayerTab && room && (
+        <HostClaim host={room.host} hostingElsewhere={amHost} request={request} />
+      )}
     </main>
   );
 }
