@@ -1,19 +1,24 @@
-import { useEffect, useState } from "react";
+import { useCallback, useState } from "react";
+import { Join } from "./Join";
+import { RoomView } from "./RoomView";
+import { clearSession, loadSession, type StoredSession } from "./session";
 
 export function App() {
-  const [health, setHealth] = useState<string>("checking…");
+  const [session, setSession] = useState<StoredSession | null>(loadSession);
+  const [joinMessage, setJoinMessage] = useState<string | undefined>();
 
-  useEffect(() => {
-    fetch("/api/health")
-      .then((r) => r.json())
-      .then((d: { pings: number }) => setHealth(`Room is up (pinged ${d.pings} times)`))
-      .catch(() => setHealth("Room unreachable"));
+  const leave = useCallback(() => {
+    clearSession();
+    setJoinMessage(undefined);
+    setSession(null);
   }, []);
 
-  return (
-    <main className="app">
-      <h1>Gym Music</h1>
-      <p>{health}</p>
-    </main>
-  );
+  const unauthorized = useCallback(() => {
+    clearSession();
+    setJoinMessage("Your session ended (the room password may have changed). Please join again.");
+    setSession(null);
+  }, []);
+
+  if (!session) return <Join onJoined={setSession} message={joinMessage} />;
+  return <RoomView session={session} onLeave={leave} onUnauthorized={unauthorized} />;
 }

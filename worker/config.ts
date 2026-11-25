@@ -8,6 +8,9 @@ export const CONFIG = {
   historyLength: 50,
   /** Votes needed to skip with n people connected (Host included). */
   skipVotesNeeded: (n: number) => Math.floor(n / 2) + 1,
-  /** Display name length limits. */
+  /** Display name length limits (in characters). */
   nameMaxLength: 24,
+  /** Failed password/PIN attempts allowed per IP within the window. */
+  authFailureLimit: 10,
+  authFailureWindowMinutes: 10,
 } as const;

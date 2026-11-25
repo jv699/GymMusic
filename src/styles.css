@@ -1,9 +1,71 @@
 :root {
   color-scheme: dark;
   --bg: #0f1115;
+  --surface: #181b22;
+  --border: #2a2f3a;
   --text: #e8eaed;
+  --muted: #9aa0aa;
+  --accent: #4ade80;
+  --accent-text: #052e12;
+  --warn: #fbbf24;
+  --error: #f87171;
   font-family: system-ui, -apple-system, sans-serif;
+  font-size: 17px;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); }
-.app { padding: 16px; max-width: 640px; margin: 0 auto; }
+.app {
+  padding: 16px;
+  padding-top: max(16px, env(safe-area-inset-top));
+  max-width: 640px;
+  margin: 0 auto;
+  display: grid;
+  gap: 16px;
+}
+h1 { margin: 0; font-size: 1.5rem; }
+h2 { margin: 0 0 8px; font-size: 1rem; color: var(--muted); font-weight: 600; }
+.muted { color: var(--muted); }
+.stack { display: grid; gap: 16px; }
+label { display: grid; gap: 6px; font-weight: 600; }
+input {
+  font: inherit;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  min-height: 48px;
+}
+input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+button {
+  font: inherit;
+  font-weight: 600;
+  min-height: 48px;
+  padding: 0 18px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+button.primary { background: var(--accent); color: var(--accent-text); border-color: transparent; }
+button.ghost { background: transparent; }
+button:disabled { opacity: 0.6; }
+.error { color: var(--error); margin: 0; }
+.banner {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--warn) 15%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+}
+.join { padding-top: max(48px, env(safe-area-inset-top)); }
+.topbar { display: flex; align-items: center; gap: 12px; }
+.topbar h1 { flex: 1; }
+.pill { font-size: 0.8rem; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; }
+.pill.open { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+.pill.connecting, .pill.reconnecting { color: var(--warn); }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px; }
+.card p { margin: 0; }
+.members { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.tag { margin-left: 8px; font-size: 0.75rem; padding: 2px 8px; border-radius: 999px; background: var(--accent); color: var(--accent-text); }
