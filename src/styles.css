@@ -104,3 +104,5 @@ button.big { min-height: 56px; font-size: 1.1rem; }
 .progress-fill { height: 100%; background: var(--accent); transition: width 1s linear; }
 .progress-times { display: flex; justify-content: space-between; gap: 8px; margin-top: 6px; }
 .banner { cursor: pointer; }
+button.skip { margin-top: 12px; }
+button.skip.voted { border-color: var(--warn); color: var(--warn); }

@@ -50,10 +50,17 @@ export interface HostInfo {
   connected: boolean;
 }
 
+export interface SkipVotes {
+  /** Session IDs that voted to skip the current song. */
+  voters: string[];
+  needed: number;
+}
+
 export interface RoomSnapshot {
   members: Member[];
   host: HostInfo | null;
   nowPlaying: NowPlaying | null;
+  skip: SkipVotes;
   queue: QueueItem[];
   /** Server clock when sent, so clients can correct for their own clock being off. */
   serverTime: number;
@@ -76,6 +83,8 @@ export type ClientMessage =
   /** The Host's player tab reconnected; carries what its player is doing. */
   | { type: "resumeHost"; requestId: string; player: PlayerState | null }
   | { type: "releaseHost"; requestId: string }
+  | { type: "voteSkip"; requestId: string }
+  | { type: "unvoteSkip"; requestId: string }
   | { type: "hostSkip"; requestId: string }
   | { type: "hostPause"; requestId: string }
   | { type: "hostResume"; requestId: string }

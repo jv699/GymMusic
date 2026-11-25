@@ -1,12 +1,16 @@
-import type { HostInfo, NowPlaying } from "../shared/protocol";
+import { useState } from "react";
+import type { ClientRequest, HostInfo, NowPlaying, RequestResult, SkipVotes } from "../shared/protocol";
 import { formatDuration } from "./format";
 import { useNow } from "./useNow";
 
 interface Props {
   nowPlaying: NowPlaying | null;
   host: HostInfo | null;
+  skip: SkipVotes;
+  mySessionId: string;
   queueLength: number;
   serverOffset: number;
+  request: (message: ClientRequest) => Promise<RequestResult>;
 }
 
 function statusText(np: NowPlaying, host: HostInfo | null): string | null {
@@ -20,7 +24,9 @@ function statusText(np: NowPlaying, host: HostInfo | null): string | null {
   }
 }
 
-export function NowPlayingCard({ nowPlaying, host, queueLength, serverOffset }: Props) {
+export function NowPlayingCard({ nowPlaying, host, skip, mySessionId, queueLength, serverOffset, request }: Props) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const ticking = nowPlaying?.status === "playing" && nowPlaying.startedAt !== null;
   const now = useNow(ticking) + serverOffset;
 
@@ -39,6 +45,15 @@ export function NowPlayingCard({ nowPlaying, host, queueLength, serverOffset }: 
   const position = ticking ? (now - nowPlaying.startedAt!) / 1000 : nowPlaying.pausedAtPosition;
   const clamped = Math.min(item.durationSec, Math.max(0, position));
   const status = statusText(nowPlaying, host);
+  const voted = skip.voters.includes(mySessionId);
+
+  async function toggleVote() {
+    setBusy(true);
+    setError(null);
+    const res = await request({ type: voted ? "unvoteSkip" : "voteSkip" });
+    setBusy(false);
+    if (!res.ok) setError(res.message);
+  }
 
   return (
     <section className="card">
@@ -59,6 +74,10 @@ export function NowPlayingCard({ nowPlaying, host, queueLength, serverOffset }: 
         {status && <span className="warn">{status}</span>}
         <span>{formatDuration(item.durationSec)}</span>
       </div>
+      <button className={`wide skip ${voted ? "voted" : ""}`} onClick={toggleVote} disabled={busy} aria-pressed={voted}>
+        {voted ? "You voted to skip" : "Vote to skip"} · {skip.voters.length}/{skip.needed}
+      </button>
+      {error && <p className="error">{error}</p>}
     </section>
   );
 }

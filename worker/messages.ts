@@ -43,6 +43,8 @@ export function parseClientMessage(text: string): ClientMessage | null {
       return player === undefined ? null : { type: "resumeHost", requestId, player };
     }
     case "releaseHost":
+    case "voteSkip":
+    case "unvoteSkip":
     case "hostSkip":
     case "hostPause":
     case "hostResume":

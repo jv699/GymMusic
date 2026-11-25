@@ -56,8 +56,11 @@ export function RoomView({
       <NowPlayingCard
         nowPlaying={room?.nowPlaying ?? null}
         host={room?.host ?? null}
+        skip={room?.skip ?? { voters: [], needed: 1 }}
+        mySessionId={session.sessionId}
         queueLength={room?.queue.length ?? 0}
         serverOffset={serverOffset}
+        request={request}
       />
 
       {isPlayerTab && (

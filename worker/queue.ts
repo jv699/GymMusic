@@ -29,3 +29,16 @@ export function duplicateReason(
   }
   return null;
 }
+
+/**
+ * Vote-to-skip tally. Votes from people who are no longer connected don't count, and the
+ * threshold depends on how many people are connected right now (Host included).
+ */
+export function tallySkipVotes(
+  voters: readonly string[],
+  connected: ReadonlySet<string>,
+): { voters: string[]; needed: number; skip: boolean } {
+  const live = voters.filter((v, i) => connected.has(v) && voters.indexOf(v) === i);
+  const needed = CONFIG.skipVotesNeeded(connected.size);
+  return { voters: live, needed, skip: connected.size > 0 && live.length >= needed };
+}

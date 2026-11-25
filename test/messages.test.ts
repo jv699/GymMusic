@@ -93,3 +93,10 @@ describe("parseClientMessage: host messages", () => {
     expect(parseClientMessage(text)).toBeNull();
   });
 });
+
+describe("parseClientMessage: skip votes", () => {
+  it("parses voteSkip and unvoteSkip", () => {
+    expect(parseClientMessage('{"type":"voteSkip","requestId":"r"}')).toEqual({ type: "voteSkip", requestId: "r" });
+    expect(parseClientMessage('{"type":"unvoteSkip","requestId":"r"}')).toEqual({ type: "unvoteSkip", requestId: "r" });
+  });
+});

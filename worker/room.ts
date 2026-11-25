@@ -9,13 +9,14 @@ import type {
   QueueItem,
   RoomSnapshot,
   ServerMessage,
+  SkipVotes,
 } from "../shared/protocol";
 import { PING, PONG, WS_PROTOCOL } from "../shared/protocol";
 import { isVideoId } from "../shared/youtube";
 import { ConfigError, issueToken, normalizeName, requireSecrets, secretEquals } from "./auth";
 import { CONFIG } from "./config";
 import { parseClientMessage } from "./messages";
-import { duplicateReason, type FinishedItem } from "./queue";
+import { duplicateReason, tallySkipVotes, type FinishedItem } from "./queue";
 import { lookupVideo } from "./youtube";
 
 /** Identity attached to each socket; survives hibernation via serializeAttachment. */
@@ -31,6 +32,12 @@ interface SocketInfo {
 interface HostRecord {
   sessionId: string;
   name: string;
+}
+
+/** Votes for one specific song, so they can't carry over to the next one. */
+interface StoredSkipVotes {
+  itemId: string;
+  voters: string[];
 }
 
 /** Headers the Worker sets after verifying the token. Never trusted from the client directly. */
@@ -170,6 +177,9 @@ export class Room extends DurableObject<Env> {
         return this.resumeHost(ws, info, msg.player, reply);
       case "releaseHost":
         return this.releaseHost(info, reply);
+      case "voteSkip":
+      case "unvoteSkip":
+        return this.vote(info, msg.type === "voteSkip", reply);
       case "hostSkip":
       case "hostPause":
       case "hostResume":
@@ -207,6 +217,8 @@ export class Room extends DurableObject<Env> {
         });
       }
     }
+    // Fewer people now: their votes go and the threshold drops, which may tip a skip.
+    this.applySkipVotes(ws);
     this.broadcastSnapshot(ws);
   }
 
@@ -265,6 +277,49 @@ export class Room extends DurableObject<Env> {
       },
       Date.now(),
     );
+  }
+
+  // ---- Vote to skip ----------------------------------------------------------
+
+  private vote(who: SocketInfo, add: boolean, reply: Reply): void {
+    const np = this.nowPlaying();
+    if (!np) return reply(false, "Nothing is playing.");
+    const voters = new Set(this.storedVoters(np.item.id));
+    if (add) voters.add(who.sessionId);
+    else voters.delete(who.sessionId);
+    this.setMeta<StoredSkipVotes>("skipVotes", { itemId: np.item.id, voters: [...voters] });
+    const skipped = this.applySkipVotes();
+    this.broadcastSnapshot();
+    reply(true, skipped ? `Skipped “${np.item.title}”.` : add ? "Voted to skip." : "Vote removed.");
+  }
+
+  /** Drop votes from people who left; skip if the threshold is met. Returns whether it skipped. */
+  private applySkipVotes(exclude?: WebSocket): boolean {
+    const np = this.nowPlaying();
+    if (!np) return false;
+    const stored = this.storedVoters(np.item.id);
+    if (stored.length === 0) return false;
+    const tally = tallySkipVotes(stored, this.connectedSessions(exclude));
+    if (tally.skip) {
+      this.advance();
+      this.broadcastNotice(`Skipped “${np.item.title}” by vote.`, exclude);
+      return true;
+    }
+    if (tally.voters.length !== stored.length) {
+      this.setMeta<StoredSkipVotes>("skipVotes", { itemId: np.item.id, voters: tally.voters });
+    }
+    return false;
+  }
+
+  private storedVoters(itemId: string): string[] {
+    const stored = this.getMeta<StoredSkipVotes>("skipVotes");
+    return stored?.itemId === itemId ? stored.voters : [];
+  }
+
+  private skipState(exclude?: WebSocket): SkipVotes {
+    const np = this.nowPlaying();
+    const tally = tallySkipVotes(np ? this.storedVoters(np.item.id) : [], this.connectedSessions(exclude));
+    return { voters: tally.voters, needed: tally.needed };
   }
 
   // ---- Host role -----------------------------------------------------------
@@ -424,6 +479,7 @@ export class Room extends DurableObject<Env> {
 
   /** Pop the head of the queue into now-playing (or clear it if the queue is empty). */
   private startNext(): void {
+    this.setMeta("skipVotes", null);
     const row = this.ctx.storage.sql
       .exec<{ id: string; data: string }>("SELECT id, data FROM queue ORDER BY seq LIMIT 1")
       .toArray()[0];
@@ -506,6 +562,15 @@ export class Room extends DurableObject<Env> {
     return this.sockets(exclude).find((ws) => socketInfo(ws)?.player) ?? null;
   }
 
+  private connectedSessions(exclude?: WebSocket): Set<string> {
+    const ids = new Set<string>();
+    for (const ws of this.sockets(exclude)) {
+      const info = socketInfo(ws);
+      if (info) ids.add(info.sessionId);
+    }
+    return ids;
+  }
+
   private members(exclude?: WebSocket): Member[] {
     const hostId = this.host()?.sessionId;
     const bySession = new Map<string, Member>();
@@ -529,6 +594,7 @@ export class Room extends DurableObject<Env> {
       members: this.members(exclude),
       host: hostInfo,
       nowPlaying: this.nowPlaying(),
+      skip: this.skipState(exclude),
       queue: this.queue(),
       serverTime: Date.now(),
     };
@@ -548,8 +614,8 @@ export class Room extends DurableObject<Env> {
     }
   }
 
-  private broadcastNotice(message: string): void {
-    for (const ws of this.sockets()) this.send(ws, { type: "notice", message });
+  private broadcastNotice(message: string, exclude?: WebSocket): void {
+    for (const ws of this.sockets(exclude)) this.send(ws, { type: "notice", message });
   }
 
   private send(ws: WebSocket, message: ServerMessage): void {
