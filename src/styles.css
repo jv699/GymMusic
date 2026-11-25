@@ -1,0 +1,9 @@
+:root {
+  color-scheme: dark;
+  --bg: #0f1115;
+  --text: #e8eaed;
+  font-family: system-ui, -apple-system, sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); }
+.app { padding: 16px; max-width: 640px; margin: 0 auto; }
